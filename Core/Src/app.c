@@ -121,7 +121,7 @@ void Refresh_Display(void)
         /* 巡线界面：未启动时的初始画面，运行后由 main.c 每 100ms 刷新 */
         OLED_ShowString(0, 0, "==== LINE ====");
         OLED_ShowString(0, 1, "1:Start 4:Back");
-        OLED_ShowString(0, 2, "Sensor Status:");
+        OLED_ShowString(0, 2, "S: 1 1 1 1 1");
         OLED_ShowString(0, 7, "4:Back");
     }
     else

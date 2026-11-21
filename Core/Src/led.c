@@ -22,8 +22,8 @@ static uint32_t blink_last_toggle = 0;   /* 上次翻转的时间     */
 static void LED_Write(uint8_t on1, uint8_t on2)
 {
     /* 亮 → 输出低电平(RESET)；灭 → 输出高电平(SET) */
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, on1 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, on2 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, on1 ? GPIO_PIN_RESET : GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, on2 ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
 
 /* ==================================================================

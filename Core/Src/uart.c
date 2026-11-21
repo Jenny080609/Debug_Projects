@@ -82,14 +82,12 @@ void UART_Task(void)
 }
 
     rx_flag = 0;
-		printf("---收到指令：[%s]\r\n",rx_buf);
 
     /* 1. 数字命令：如 "111"，直接修改变量 a */
     if (sscanf(rx_buf, "%d", &value) == 1)
     {
         var_a = value;              /* 修改全局变量 a */
         uart_refresh_flag = 1;      /* 通知主循环刷新 OLED */
-			  printf("---解析成功！var_a = %d\r\n",var_a);
     }
     /* 2. 查询命令："GET A"，把当前变量 a 的值发回上位机 */
     else if (strncmp(rx_buf, "GET A", 5) == 0)

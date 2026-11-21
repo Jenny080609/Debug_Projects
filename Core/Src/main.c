@@ -80,17 +80,12 @@ int fputc(int ch, FILE *f)
 /* ================= 巡线全局状态 ================= */
 uint8_t  line_running     = 0;   /* 0=停车，1=跑圈中 */
 uint32_t line_start_tick  = 0;   /* 发车时刻（HAL_GetTick） */
-uint32_t line_sample_tick = 0;   /* 10ms 采样计时 */
 uint32_t line_ui_tick     = 0;   /* 100ms 显示计时 */
-uint32_t line_lost_tick   = 0;   /* 脱线（全白）起始时刻，0 表示在线 */
-float    last_time        = 0.0f;/* 本圈用时（秒，保留 1 位小数） */
-uint8_t  line_black_cnt   = 0;   /* 全黑连续采样次数（消抖用） */
+uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒，整数显示，不依赖浮点 printf） */
+uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
 
-/* 上一次动作：脱线（全白）时沿用，给小车"找线"的机会 */
-#define LINE_ACT_FORWARD  0
-#define LINE_ACT_LEFT     1
-#define LINE_ACT_RIGHT    2
-uint8_t  last_error_action = LINE_ACT_FORWARD;
+/* 循迹的所有可调参数都移到了 line.h 的 LC_xxx，这里只留日志开关 */
+#define LINE_DEBUG_LOG          1     /* 1=串口输出巡线日志；录制考核视频前改成 0 */
 /* USER CODE END 0 */
 
 /**
@@ -103,7 +98,7 @@ int main(void)
   /* USER CODE BEGIN 1 */
   uint8_t key;                  /* 本周期扫描到的按键值，0 表示没按键 */
   uint32_t led_ui_tick = 0;     /* LED 状态界面上次刷新时间 */
-  char line_spaced[12];         /* "1 1 0 1 1" 格式的传感器状态 */
+  char line_spaced[20];         /* "S: 1 1 0 1 1" 格式的传感器状态 */
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -200,15 +195,13 @@ int main(void)
         /* ---------- 巡线子菜单 ---------- */
         if (key == 1 && line_running == 0)      /* 按键1：开始巡线 */
         {
-          Beep_Once();                          /* 先响一声，约 100ms */
-          line_running      = 1;
-          line_start_tick   = HAL_GetTick();    /* 发车瞬间开始计时 */
-          line_sample_tick  = HAL_GetTick();
-          line_ui_tick      = 0;                /* 立即刷新界面 */
-          line_black_cnt    = 0;
-          line_lost_tick    = 0;                /* 清除脱线状态 */
-          last_error_action = LINE_ACT_FORWARD; /* 起步默认直行 */
-          last_time         = 0.0f;             /* 清空上一圈成绩 */
+          Beep_Once();                          /* 先鸣叫（阻塞 100ms），再起跑 */
+          line_start_tick  = HAL_GetTick();     /* 响完再计时，成绩不含蜂鸣器 */
+          line_running     = 1;
+          line_ui_tick     = 0;                 /* 立即刷新界面 */
+          line_lap_ms      = 0;
+          line_end_reason  = 0;
+          Line_ControlReset(line_start_tick);   /* 状态机 + 10ms 节拍全部复位 */
           printf("LINE START\r\n");
         }
         else if (key == 4)                      /* 按键4：强制停车并退出 */
@@ -217,11 +210,12 @@ int main(void)
 
           if (line_running)                     /* 中途手动停止，记录已用时 */
           {
-            last_time = (HAL_GetTick() - line_start_tick) / 1000.0f;
-            printf("LINE ABORT: %.1f s\r\n", last_time);
+            line_lap_ms = HAL_GetTick() - line_start_tick;
+            printf("LINE ABORT: %lu ms\r\n", (unsigned long)line_lap_ms);
           }
 
-          line_running = 0;
+          line_running    = 0;
+          line_end_reason = 0;                  /* 手动停不算跑完 */
           sys_state = MENU_MAIN;
           Refresh_Display();
         }
@@ -264,84 +258,33 @@ int main(void)
     /* 7. 巡线任务：10ms 采样控制，100ms 刷新显示 */
     if (sys_state == MODE_LINE)
     {
-      /* --- 10ms：读传感器并控制电机 --- */
-      if (line_running && (HAL_GetTick() - line_sample_tick) >= 10)
+      /* --- 10ms：采样 + 控制（节拍由 SysTick 每 10ms 置位） --- */
+      if (line_running && g_line_tick)
       {
         const char *s;
-        uint8_t left, right, mid;
+        int        sp_l = 0, sp_r = 0;
+        LC_State_t st;
 
-        line_sample_tick = HAL_GetTick();
-        s = Line_ReadSensors();
+        g_line_tick = 0;                         /* 消费掉本周期节拍 */
 
-        /* --- 判圈：连续 5 次全黑（约 50ms）+ 已跑 ≥3 秒 --- */
-        if (Line_IsAllBlack())
+        s  = Line_ReadSensors();                 /* 本周期只读一次传感器 */
+        st = Line_ControlStep(s, HAL_GetTick(), &sp_l, &sp_r);
+
+        if (st == LC_FINISH || st == LC_GIVEUP)
         {
-          if (line_black_cnt < 5) line_black_cnt++;
+          Motor_Stop();                          /* 到终点 / 找线超时：停车 */
+          line_lap_ms     = HAL_GetTick() - line_start_tick;
+          line_running    = 0;
+          line_ui_tick    = 0;                   /* 立即刷新最终画面 */
+          line_end_reason = (st == LC_FINISH) ? 1 : 2;
+          Beep_Once();
+          printf("LINE END: %s %lu ms\r\n",
+                 (st == LC_FINISH) ? "FINISH" : "LOST",
+                 (unsigned long)line_lap_ms);
         }
         else
         {
-          line_black_cnt = 0;
-        }
-
-        if (line_black_cnt >= 5 &&
-            (HAL_GetTick() - line_start_tick) >= 3000)
-        {
-          Motor_Stop();                              /* 自动停车 */
-          last_time = (HAL_GetTick() - line_start_tick) / 1000.0f;
-          line_running = 0;
-          line_black_cnt = 0;
-          line_lost_tick = 0;
-          line_ui_tick = 0;                          /* 立即刷新最终画面 */
-          printf("LAP DONE: %.1f s\r\n", last_time);
-        }
-        else
-        {
-          left  = (s[0] == '0' || s[1] == '0');
-          right = (s[3] == '0' || s[4] == '0');
-          mid   = (s[2] == '0');
-
-          if (left && right)                    /* 宽线 / 两侧都压：居中直行 */
-          {
-            Motor_Forward();
-            last_error_action = LINE_ACT_FORWARD;
-            line_lost_tick = 0;
-          }
-          else if (left)                        /* 左侧压线：急左转 */
-          {
-            Motor_TurnLeft();
-            last_error_action = LINE_ACT_LEFT;
-            line_lost_tick = 0;
-          }
-          else if (right)                       /* 右侧压线：急右转 */
-          {
-            Motor_TurnRight();
-            last_error_action = LINE_ACT_RIGHT;
-            line_lost_tick = 0;
-          }
-          else if (mid)                         /* 中间压线：直行 */
-          {
-            Motor_Forward();
-            last_error_action = LINE_ACT_FORWARD;
-            line_lost_tick = 0;
-          }
-          else                                  /* 全白：脱线找线，绝不停车 */
-          {
-            if (line_lost_tick == 0) line_lost_tick = HAL_GetTick();
-
-            if ((HAL_GetTick() - line_lost_tick) <= 300)
-            {
-              /* 300ms 内：保持上一次的转向继续找线 */
-              if (last_error_action == LINE_ACT_LEFT)       Motor_TurnLeft();
-              else if (last_error_action == LINE_ACT_RIGHT) Motor_TurnRight();
-              else                                          Motor_Forward();
-            }
-            else
-            {
-              /* 超过 300ms 仍无线：改直行继续找，仍然不停车 */
-              Motor_Forward();
-              last_error_action = LINE_ACT_FORWARD;
-            }
-          }
+          Motor_Set(sp_l, sp_r);                 /* 比例差速输出 */
         }
       }
 
@@ -350,41 +293,70 @@ int main(void)
       {
         const char *s;
         char buf[24];
+        int  e, ae;
+        uint32_t now;
 
         line_ui_tick = HAL_GetTick();
-        s = Line_ReadSensors();
+        now = line_ui_tick;
+        s   = Line_ReadSensors();
 
-        sprintf(line_spaced, "%c %c %c %c %c",
+        sprintf(line_spaced, "S: %c %c %c %c %c",
                 s[0], s[1], s[2], s[3], s[4]);
 
         OLED_ShowString(0, 0, "==== LINE ====");
 
         if (line_running)
         {
-          /* 跑圈中：实时累加显示已用时间 */
-          sprintf(buf, "Time: %.1f s",
-                  (HAL_GetTick() - line_start_tick) / 1000.0f);
-          OLED_ShowString(0, 7, "4:Stop");
+          /* 跑圈中：实时累加显示已用时间（整数毫秒换算，不依赖浮点 printf） */
+          uint32_t ms = now - line_start_tick;
+          sprintf(buf, "Time: %lu.%lu s ",
+                  (unsigned long)(ms / 1000), (unsigned long)((ms % 1000) / 100));
+          OLED_ShowString(0, 7, "4:Stop         ");
         }
-        else if (last_time > 0.0f)
+        else if (line_end_reason != 0)
         {
-          /* 跑完一圈：固定显示本圈成绩（6x8 字库无中文，用 Last 代替“本圈用时”） */
-          sprintf(buf, "Last: %.1f s", last_time);
+          /* 跑完一圈：固定显示本圈成绩 */
+          sprintf(buf, "Last: %lu.%lu s ",
+                  (unsigned long)(line_lap_ms / 1000),
+                  (unsigned long)((line_lap_ms % 1000) / 100));
           OLED_ShowString(0, 7, "1:Start 4:Back");
         }
         else
         {
-          sprintf(buf, "1:Start 4:Back     ");
-          OLED_ShowString(0, 7, "4:Back");
+          sprintf(buf, "Ready.          ");
+          OLED_ShowString(0, 7, "4:Back         ");
         }
         OLED_ShowString(0, 1, buf);
         OLED_ShowString(0, 2, line_spaced);
 
-        printf("Sensor: %s  %s\r\n", line_spaced, line_running ? "RUN" : "STOP");
+        /* 第 4 行：状态机状态 */
+        switch (Line_ControlState())
+        {
+          case LC_NORMAL: OLED_ShowString(0, 3, "St: NORMAL     "); break;
+          case LC_LOST:   OLED_ShowString(0, 3, "St: LOST       "); break;
+          case LC_FINISH: OLED_ShowString(0, 3, "St: FINISH     "); break;
+          default:        OLED_ShowString(0, 3, "St: GIVEUP     "); break;
+        }
+
+        /* 第 5 行：实时偏差，调 Kp 时看这个数 */
+        e  = Line_ControlErr();
+        ae = (e < 0) ? -e : e;
+        sprintf(buf, "Err:%c%d        ", (e < 0) ? '-' : '+', ae);
+        OLED_ShowString(0, 4, buf);
+
+        /* 第 6 行：黑带已经持续多少毫秒（标定终点阈值用） */
+        sprintf(buf, "Blk:%lu ms      ",
+                (unsigned long)Line_ControlBlackMs(now));
+        OLED_ShowString(0, 5, buf);
+
+#if LINE_DEBUG_LOG
+        printf("%s St:%d E:%d\r\n",
+               line_spaced, (int)Line_ControlState(), Line_ControlErr());
+#endif
       }
     }
 
-    HAL_Delay(5);
+    HAL_Delay(2);          /* 主循环让出 CPU；控制节拍由 SysTick 的 10ms 标志保证 */
 		
   /* USER CODE END 3 */
 }

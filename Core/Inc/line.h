@@ -22,7 +22,7 @@ uint8_t Line_IsAllWhite(void);
  * ================================================================== */
 
 /* ---------------- 速度与转向 ---------------- */
-#define LC_BASE_SPEED        45   /* 直行基础速度 0~100（原 65 太快要降下来） */
+#define LC_BASE_SPEED        38   /* 直行基础速度 0~100（降低后差速行程才够，避免被 MIN_DRIVE 截断） */
 #define LC_KP                18   /* 比例系数：偏差 x10 后乘它，再除 10        */
 #define LC_ERR_DEADBAND       2   /* 偏差死区（x10），小于它不做修正，防抖     */
 
@@ -38,8 +38,8 @@ uint8_t Line_IsAllWhite(void);
 #define LC_START_SEARCH_MS   1000 /* 发车后 1s 内全白=还没压上线，直行找线     */
 
 /* ---------------- 黑带 / 终点 ---------------- */
-#define LC_BLACK_BAND_MIN     4   /* 同时压黑 >=4 路 = 黑带（十字/起跑/终点） */
-#define LC_FINISH_BLACK_MS   300  /* 黑带连续 >=300ms 判终点（现场标定这个值）*/
+#define LC_BLACK_BAND_MIN     5   /* 5 路全黑才算黑带（十字/起跑/终点），避免斜压线误判 */
+#define LC_FINISH_BLACK_MS   100  /* 黑带连续 >=100ms 判终点（按实车 Blk: 读数标定）*/
 #define LC_FINISH_MIN_MS    5000  /* 起跑后至少 5s 才允许判终点               */
 #define LC_ARM_MS            200  /* 起步 200ms 后才允许"武装"终点判定        */
 #define LC_MAX_RUN_MS     120000  /* 兜底：单次运行最长 120s，超时强制停车     */

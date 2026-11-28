@@ -8,6 +8,7 @@
 "menu_test\line.o"
 "menu_test\beep.o"
 "menu_test\motor.o"
+"menu_test\param.o"
 "menu_test\main.o"
 "menu_test\stm32f1xx_it.o"
 "menu_test\stm32f1xx_hal_msp.o"

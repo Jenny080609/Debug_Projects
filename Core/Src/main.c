@@ -29,6 +29,7 @@
 #include "line.h"
 #include "motor.h"
 #include "beep.h"
+#include "param.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -70,10 +71,18 @@ static void MX_TIM3_Init(void);
 /**
   * @brief printf 重定向：所有 printf 输出通过 USART1 发送
   * @note  Keil 需勾选 Use MicroLIB
+  *
+  * 这里直接写数据寄存器 + 轮询 TXE，不再调用 HAL_UART_Transmit。
+  * 原因：HAL_UART_Transmit 每个字符都会持 __HAL_LOCK，若此时上位机正好
+  * 发来一个字节，接收中断回调里的 HAL_UART_Receive_IT 会返回 HAL_BUSY，
+  * 而返回值没人检查 -> 接收中断从此再也不会重新挂上，
+  * 现场表现就是"串口用着用着突然没反应，必须断电重来"。
   */
 int fputc(int ch, FILE *f)
 {
-  HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+  (void)f;
+  while ((USART1->SR & USART_SR_TXE) == 0) { }
+  USART1->DR = (uint16_t)(ch & 0xFF);
   return ch;
 }
 
@@ -85,7 +94,7 @@ uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒，整数显示，不�
 uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
 
 /* 循迹的所有可调参数都移到了 line.h 的 LC_xxx，这里只留日志开关 */
-#define LINE_DEBUG_LOG          1     /* 1=串口输出巡线日志；录制考核视频前改成 0 */
+#define LINE_DEBUG_LOG          0     /* 1=串口输出巡线日志 */
 /* USER CODE END 0 */
 
 /**
@@ -98,6 +107,9 @@ int main(void)
   /* USER CODE BEGIN 1 */
   uint8_t key;                  /* 本周期扫描到的按键值，0 表示没按键 */
   uint32_t led_ui_tick = 0;     /* LED 状态界面上次刷新时间 */
+  uint32_t param_msg_tick = 0;  /* "Saved!" 提示的显示时刻，0=未显示 */
+  uint32_t line_slow_tick = 0;  /* 巡线界面调试行（状态/偏差/黑带）的刷新时刻 */
+  uint32_t bt_ui_tick     = 0;  /* 蓝牙页状态行的刷新时刻 */
   char line_spaced[20];         /* "S: 1 1 0 1 1" 格式的传感器状态 */
   /* USER CODE END 1 */
 
@@ -122,6 +134,7 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+  Param_Load();                 /* 从 Flash 读回基础速度（无数据则用默认 40） */
   OLED_Init();                  /* OLED 初始化：软件 I2C，PB6=SCL，PB7=SDA */
   Refresh_Display();            /* 上电先显示主菜单 */
   UART_Start();                 /* 启动第一次串口接收中断 */
@@ -166,10 +179,45 @@ int main(void)
             case 1: sys_state = MENU_INFO; break;
             case 2: Motor_Stop();          /* 进巡线界面先确保电机停转 */
                     sys_state = MODE_LINE; break;
-            case 3: sys_state = MENU_EXT;  break;
+            case 3: sys_state = MENU_EXT;  /* 进拓展子菜单，光标回到第一项 */
+                    ext_cursor = 0;        break;
             default: sys_state = MENU_MAIN; break;
           }
           Refresh_Display();        /* LED 子菜单的 Refresh_Display 内部会显示状态 */
+        }
+      }
+      else if (sys_state == MENU_EXT)
+      {
+        /* ---------- 拓展子菜单：1/2 移动光标，3 进入，4 返回主菜单 ---------- */
+        if (key == 1)
+        {
+          ext_cursor = (ext_cursor + 1) % EXT_ITEMS;
+          Refresh_Display();
+        }
+        else if (key == 2)
+        {
+          ext_cursor = (ext_cursor + EXT_ITEMS - 1) % EXT_ITEMS;
+          Refresh_Display();
+        }
+        else if (key == 3)                       /* 按键3：进入选中的拓展项 */
+        {
+          if (ext_cursor == 0) sys_state = MENU_PARAM;   /* Param Setting */
+          else
+          {
+            /* 进蓝牙控制前先确保电机停转，并关掉起步助推：
+             * 遥控是手点一下就走，不需要顶穿静摩擦；而助推那 60ms 的
+             * 100% 占空比在 12V 供电下是整车最大的一次电流冲击，
+             * 容易把 5V 逻辑拉塌 —— 表现就是"一按前进就复位回主菜单"。 */
+            g_motor_kick_enable = 0;
+            BT_Reset();                                /* 清掉进页前残留的半行命令 */
+            sys_state = MENU_BT;                       /* BT Control    */
+          }
+          Refresh_Display();
+        }
+        else if (key == 4)                       /* 按键4：返回主菜单 */
+        {
+          sys_state = MENU_MAIN;
+          Refresh_Display();
         }
       }
       else if (sys_state == MENU_LED)
@@ -199,6 +247,7 @@ int main(void)
           line_start_tick  = HAL_GetTick();     /* 响完再计时，成绩不含蜂鸣器 */
           line_running     = 1;
           line_ui_tick     = 0;                 /* 立即刷新界面 */
+          line_slow_tick   = 0;
           line_lap_ms      = 0;
           line_end_reason  = 0;
           Line_ControlReset(line_start_tick);   /* 状态机 + 10ms 节拍全部复位 */
@@ -220,6 +269,56 @@ int main(void)
           Refresh_Display();
         }
       }
+      else if (sys_state == MENU_PARAM)
+      {
+        /* ---------- 参数设置：1/2 调速，3 保存，4 返回 ---------- */
+        param_msg_tick = 0;                     /* 任何按键都先清掉 "Saved!" 提示 */
+
+        /* 菜单只管"设定值"：0~100 全范围可按键调节，考核拓展部分要演示这个。
+         * 巡线实际用的是 Line_BaseSpeed() 夹过的值（见 line.h 的 LC_SPEED_CAP），
+         * 参数界面会同时显示 Set / Run 两个值，不会出现"看着 60 却只跑 40"的黑箱。 */
+        if (key == 1)                           /* 按键1：+5，上限 100 */
+        {
+          if (g_car_speed >= 95) g_car_speed = 100;
+          else                   g_car_speed += 5;
+          Refresh_Display();
+        }
+        else if (key == 2)                      /* 按键2：-5，下限 0 */
+        {
+          if (g_car_speed <= 5) g_car_speed = 0;
+          else                  g_car_speed -= 5;
+          Refresh_Display();
+        }
+        else if (key == 3)                      /* 按键3：写入 Flash */
+        {
+          if (Param_Save())
+          {
+            OLED_ShowString(0, 5, "Saved!         ");
+            param_msg_tick = HAL_GetTick();
+            printf("PARAM SAVE: %d\r\n", g_car_speed);
+          }
+          else
+          {
+            OLED_ShowString(0, 5, "Save FAIL!     ");
+            printf("PARAM SAVE FAIL\r\n");
+          }
+        }
+        else if (key == 4)                      /* 按键4：返回拓展菜单 */
+        {
+          sys_state = MENU_EXT;
+          Refresh_Display();
+        }
+      }
+      else if (sys_state == MENU_BT)
+      {
+        /* ---------- 蓝牙控制：按键只负责退出，动作全部来自串口 ---------- */
+        if (key == 4)
+        {
+          BT_Stop();                 /* 必须先停：否则车会带着速度跑出去撞墙 */
+          sys_state = MENU_EXT;
+          Refresh_Display();
+        }
+      }
       else
       {
         /* ---------- 其它子菜单：只响应返回键 ---------- */
@@ -231,8 +330,19 @@ int main(void)
       }
     }
 
-    /* 3. 串口任务："111" 修改 var_a，"GET A" 返回 var_a */
+    /* 3. 串口任务："111" 修改 var_a，"GET A" 返回 var_a，其余交给蓝牙解析 */
     UART_Task();
+
+    /* 3b. 蓝牙遥控任务：链路超时自动停车 / 离开菜单兜底停车
+     *     必须放在 UART_Task 之后：先处理完新指令，再判断链路是否还活着。 */
+    BT_Task();
+
+    /* 3c. 蓝牙页每 150ms 刷一次状态行（只在本菜单内，不影响其它界面） */
+    if (sys_state == MENU_BT && (HAL_GetTick() - bt_ui_tick) >= 150)
+    {
+      bt_ui_tick = HAL_GetTick();
+      Refresh_BT_Status();
+    }
 
     /* 4. var_a 被修改且正在信息界面时，刷新屏幕 */
     if (uart_refresh_flag)
@@ -255,6 +365,14 @@ int main(void)
       Refresh_LED_Status();
     }
 		
+    /* 6b. 参数页的 "Saved!" 提示显示 800ms 后自动消失 */
+    if (sys_state == MENU_PARAM && param_msg_tick != 0 &&
+        (HAL_GetTick() - param_msg_tick) >= 800)
+    {
+      param_msg_tick = 0;
+      Refresh_Display();
+    }
+
     /* 7. 巡线任务：10ms 采样控制，100ms 刷新显示 */
     if (sys_state == MODE_LINE)
     {
@@ -275,7 +393,8 @@ int main(void)
           Motor_Stop();                          /* 到终点 / 找线超时：停车 */
           line_lap_ms     = HAL_GetTick() - line_start_tick;
           line_running    = 0;
-          line_ui_tick    = 0;                   /* 立即刷新最终画面 */
+          line_ui_tick    = 0;
+          line_slow_tick  = 0;                   /* 立即刷新最终画面 */
           line_end_reason = (st == LC_FINISH) ? 1 : 2;
           Beep_Once();
           printf("LINE END: %s %lu ms\r\n",
@@ -288,71 +407,101 @@ int main(void)
         }
       }
 
-      /* --- 100ms：刷新 OLED 和串口 --- */
-      if ((HAL_GetTick() - line_ui_tick) >= 100)
+      /* --- 计时行：跑圈中 300ms 刷一次，停车后 100ms ---
+       * OLED 走软件 I2C，一行 16 个字符约 6ms。100ms 刷一次就是 6% 的
+       * CPU 时间被阻塞，而控制节拍只有 10ms，等于每 10 次控制就有 1 次被推后。
+       * 跑圈中降到 300ms，把这条干扰压到 2% 以下。 */
+      if ((HAL_GetTick() - line_ui_tick) >= (line_running ? 300UL : 100UL))
       {
-        const char *s;
         char buf[24];
-        int  e, ae;
-        uint32_t now;
+        uint32_t now, ms;
 
         line_ui_tick = HAL_GetTick();
         now = line_ui_tick;
-        s   = Line_ReadSensors();
-
-        sprintf(line_spaced, "S: %c %c %c %c %c",
-                s[0], s[1], s[2], s[3], s[4]);
-
-        OLED_ShowString(0, 0, "==== LINE ====");
 
         if (line_running)
         {
           /* 跑圈中：实时累加显示已用时间（整数毫秒换算，不依赖浮点 printf） */
-          uint32_t ms = now - line_start_tick;
+          ms = now - line_start_tick;
           sprintf(buf, "Time: %lu.%lu s ",
                   (unsigned long)(ms / 1000), (unsigned long)((ms % 1000) / 100));
-          OLED_ShowString(0, 7, "4:Stop         ");
         }
-        else if (line_end_reason != 0)
+        else if (line_end_reason == 1)          /* 正常到达终点 */
         {
-          /* 跑完一圈：固定显示本圈成绩 */
           sprintf(buf, "Last: %lu.%lu s ",
                   (unsigned long)(line_lap_ms / 1000),
                   (unsigned long)((line_lap_ms % 1000) / 100));
-          OLED_ShowString(0, 7, "1:Start 4:Back");
+        }
+        else if (line_end_reason == 2)          /* 找线超时：不算成绩，不显示 Last */
+        {
+          sprintf(buf, "GiveUp          ");
         }
         else
         {
           sprintf(buf, "Ready.          ");
-          OLED_ShowString(0, 7, "4:Back         ");
         }
         OLED_ShowString(0, 1, buf);
-        OLED_ShowString(0, 2, line_spaced);
 
-        /* 第 4 行：状态机状态 */
-        switch (Line_ControlState())
+        /* --- 300ms：标题、传感器、状态、偏差、黑带时长 ---
+         * !! 只在停车状态下刷新 !!
+         * 跑圈中刷新是致命干扰：这里一次要刷 5 行（标题 + S + St + Err + Blk），
+         * 软件 I2C 每行约 6ms，合计 25~30ms。控制节拍是 10ms，
+         * 等于每 300ms 就凭空丢掉 2~3 个控制周期 —— 车会规律性地
+         * "迟钝一下再猛修一下"，和 PID 形成拍频，现场看就是车在抖。
+         * 停车状态下刷新没有这个代价，而且正好用来静态观察传感器方向。
+         */
+        /* --- 300ms：OLED 调试行（仅停车时刷） ---
+         * 串口日志默认关闭（LINE_DEBUG_LOG=0）；排查时临时改成 1，
+         * 打开后一行 30 字符在 115200 下约 2.6ms，会占少量控制时间。
+         * OLED 则必须只在停车时刷：这里一次刷 5 行（标题 + S + St + Err + Blk），
+         * 软件 I2C 每行约 6ms，合计 25~30ms。控制节拍只有 10ms，
+         * 等于每 300ms 就凭空丢掉 2~3 个控制周期 —— 车会规律性地
+         * "迟钝一下再猛修一下"，和 PID 形成拍频，现场看就是车在抖。
+         * 停车时刷新没有这个代价，而且正好用来静态核对传感器方向。
+         */
+        if ((now - line_slow_tick) >= 300)
         {
-          case LC_NORMAL: OLED_ShowString(0, 3, "St: NORMAL     "); break;
-          case LC_LOST:   OLED_ShowString(0, 3, "St: LOST       "); break;
-          case LC_FINISH: OLED_ShowString(0, 3, "St: FINISH     "); break;
-          default:        OLED_ShowString(0, 3, "St: GIVEUP     "); break;
-        }
+          const char *s;
+          int e, ae;
 
-        /* 第 5 行：实时偏差，调 Kp 时看这个数 */
-        e  = Line_ControlErr();
-        ae = (e < 0) ? -e : e;
-        sprintf(buf, "Err:%c%d        ", (e < 0) ? '-' : '+', ae);
-        OLED_ShowString(0, 4, buf);
+          line_slow_tick = now;
+          s = Line_ReadSensors();
 
-        /* 第 6 行：黑带已经持续多少毫秒（标定终点阈值用） */
-        sprintf(buf, "Blk:%lu ms      ",
-                (unsigned long)Line_ControlBlackMs(now));
-        OLED_ShowString(0, 5, buf);
+          sprintf(line_spaced, "S: %c %c %c %c %c",
+                  s[0], s[1], s[2], s[3], s[4]);
 
 #if LINE_DEBUG_LOG
-        printf("%s St:%d E:%d\r\n",
-               line_spaced, (int)Line_ControlState(), Line_ControlErr());
+          printf("%s St:%d E:%d Blk:%lu\r\n",
+                 line_spaced, (int)Line_ControlState(),
+                 Line_ControlErr(),
+                 (unsigned long)Line_ControlBlackMs(now));
 #endif
+
+          if (!line_running)
+          {
+            OLED_ShowString(0, 0, "==== LINE ====");
+            OLED_ShowString(0, 2, line_spaced);
+
+            switch (Line_ControlState())
+            {
+              case LC_NORMAL: OLED_ShowString(0, 3, "St: NORMAL     "); break;
+              case LC_LOST:   OLED_ShowString(0, 3, "St: LOST       "); break;
+              case LC_FINISH: OLED_ShowString(0, 3, "St: FINISH     "); break;
+              default:        OLED_ShowString(0, 3, "St: GIVEUP     "); break;
+            }
+
+            e  = Line_ControlErr();
+            ae = (e < 0) ? -e : e;
+            sprintf(buf, "Err:%c%d        ", (e < 0) ? '-' : '+', ae);
+            OLED_ShowString(0, 4, buf);
+
+            sprintf(buf, "Blk:%lu ms      ",
+                    (unsigned long)Line_ControlBlackMs(now));
+            OLED_ShowString(0, 5, buf);
+
+            OLED_ShowString(0, 7, "1:Start 4:Back");
+          }
+        }
       }
     }
 
@@ -469,7 +618,7 @@ static void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  huart1.Init.BaudRate = 115200;
+  huart1.Init.BaudRate = 9600;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
@@ -507,10 +656,8 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_5, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_RESET);
-
-  /* PB8 蜂鸣器为低电平触发：先写高电平，确保一上电绝对不响 */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15
+                          |GPIO_PIN_8, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_SET);
@@ -536,20 +683,14 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB12 PB13 PB14 PB15 电机方向控制 */
-  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15;
+  /*Configure GPIO pins : PB12 PB13 PB14 PB15
+                           PB8 */
+  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15
+                          |GPIO_PIN_8;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : PB8 蜂鸣器，单独初始化，推挽输出，默认高电平（不响） */
-  GPIO_InitStruct.Pin = GPIO_PIN_8;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);   /* 配置完再确认一次高电平 */
 
   /*Configure GPIO pins : PB6 PB7 */
   GPIO_InitStruct.Pin = GPIO_PIN_6|GPIO_PIN_7;
@@ -559,13 +700,13 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-  /* PA5：LED2，推挽输出，初始高电平（灭） */
+  /* PA5：LED2，推挽输出，初始低电平（灭） */
   GPIO_InitStruct.Pin = GPIO_PIN_5;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
 
   /* PA0~PA3：四个按键，输入 + 内部上拉（按下为低电平） */
   GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3;

@@ -1,8 +1,12 @@
 #ifndef __PARAM_H
 #define __PARAM_H
+
 #include "app.h"
 
-void Param_Save(void);   /* 参数写入 Flash */
-void Param_Load(void);   /* 上电时读回参数 */
+/* 参数写入 Flash：成功返回 1，失败返回 0 */
+uint8_t Param_Save(void);
+
+/* 上电时从 Flash 读回参数；全新芯片则使用默认值 */
+void Param_Load(void);
 
 #endif

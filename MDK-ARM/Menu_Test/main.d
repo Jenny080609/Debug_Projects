@@ -23,4 +23,4 @@ menu_test/main.o: ..\Core\Src\main.c ..\Core\Inc\main.h \
   ..\Drivers\STM32F1xx_HAL_Driver\Inc\stm32f1xx_hal_uart.h \
   ..\Core\Inc\app.h ..\Core\Inc\key.h ..\Core\Inc\led.h \
   ..\Core\Inc\oled.h ..\Core\Inc\uart.h ..\Core\Inc\line.h \
-  ..\Core\Inc\motor.h ..\Core\Inc\beep.h
+  ..\Core\Inc\motor.h ..\Core\Inc\beep.h ..\Core\Inc\param.h

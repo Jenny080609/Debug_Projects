@@ -470,6 +470,11 @@
               <FilePath>..\Core\Inc\beep.h</FilePath>
             </File>
             <File>
+              <FileName>param.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\param.c</FilePath>
+            </File>
+            <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/main.c</FilePath>

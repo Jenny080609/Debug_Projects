@@ -14,13 +14,14 @@
 #define OLED_SDA_LOW()    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET)
 
 /*
- * 简单延时：用 for 循环凑出几个微秒，不追求精确
+ * 简单延时：for 循环凑出约 1.3us 的半周期（约 380kHz，不超过 SSD1306 的 400kHz）。
+ * 原来 30 次太保守，全屏刷新要 70~100ms，换菜单能明显感到迟滞。
  * volatile 防止编译器把空循环优化掉
  */
 static void I2C_Delay(void)
 {
     volatile uint16_t i;
-    for (i = 0; i < 30; i++)
+    for (i = 0; i < 18; i++)
     {
         __NOP();
     }

@@ -16,6 +16,11 @@ uint8_t Param_Save(void)
     uint16_t value      = (uint16_t)g_car_speed;
     uint8_t  ok         = 0;
 
+    /* 值没变就不用擦写：Flash 每页擦写寿命有限，
+     * 连续按 3 保存同一个速度没必要把这一页耗掉。 */
+    if (*(volatile uint16_t *)PARAM_FLASH_ADDR == value)
+        return 1;
+
     HAL_FLASH_Unlock();
 
     erase.TypeErase   = FLASH_TYPEERASE_PAGES;

@@ -1,0 +1,233 @@
+#ifndef __LINE_H
+#define __LINE_H
+
+#include "app.h"
+
+#define LINE_SENSOR_NUM   5      /* 5 路循迹传感器 */
+
+/* 初始化 5 路传感器引脚（PB0/PB1/PB5/PB3/PB4，上拉输入） */
+void        Line_Init(void);
+
+/* 读取 5 路传感器，返回 "11111" 这样的 5 位字符串
+ * 0 = 压黑线，1 = 白底
+ */
+const char *Line_ReadSensors(void);
+
+/* ==================================================================
+ * 巡线模块 V2（2026-12-07 重写）
+ *
+ * 结构上分成五层，每层单独可测、单独可调：
+ *   1) 采样统计   5 路 -> cnt + 原始偏差 e_raw（0/±5/±10/±15/±20 五档）
+ *   2) 位置估计   α-β 滤波器：把 5 档台阶抹成连续量，并给出横向速度 vel
+ *   3) 元素识别   黑带(十字/起跑/终点) / 断路 / 直角 / 折角 / 圆环
+ *   4) 转向       P(e_pred) + D(vel)，带斜率限制与内轮余量钳位
+ *   5) 速度规划   按 |e| 和 |vel| 自动降速，直道快、弯道慢
+ *
+ * 相比旧版的三处关键改动：
+ *   A. 偏差不再直接进 P/D。5 档台阶进 P 就是阶梯指令，进 D 就是假脉冲。
+ *      现在先用 α-β 估计出连续位置 pos 和横向速度 vel，
+ *      P 用"预测位置" e_pred = pos + vel × LC_LEAD_TICKS，
+ *      D 直接用 vel —— 提前量治延迟，vel 治量化抖。
+ *   B. 距离判据一律用"虚拟里程计"（按实际下发速度累加），
+ *      不再用固定毫秒数。速度一变，所有按时间写的判据就全错。
+ *   C. 速度会自己降：|e| 大或 |vel| 大时自动收速度，
+ *      所以基础速度可以比旧版高一点，整体反而更稳。
+ * ================================================================== */
+
+/* ---------------- 1. 控制节拍 ---------------- */
+#define LC_TICK_MS            10    /* 控制周期 10ms                       */
+#define LINE_TICK_DIV         10    /* SysTick 1ms 分频 10 -> 10ms 节拍     */
+
+/* ---------------- 2. α-β 位置估计 ----------------
+ * 每拍： pred  = pos + vel
+ *        resid = e_raw - pred
+ *        pos  += ALPHA × resid
+ *        vel  += BETA  × resid
+ * ALPHA 越大跟得越紧（越接近原始台阶），越小越平滑但越滞后。
+ * BETA  决定横向速度的估计快慢。
+ * 调法：直道还有小抖 -> ALPHA 6->5；弯道跟不上 -> ALPHA 6->7。 */
+#define LC_AB_ALPHA_X10       6     /* 位置修正系数 0.6                     */
+#define LC_AB_BETA_X10        2     /* 速度修正系数 0.2                     */
+#define LC_LEAD_TICKS         2     /* 提前量：用 vel 外推几拍后的位置      */
+#define LC_E_CLAMP            25    /* 估计位置夹幅（x10 档位单位）         */
+#define LC_VEL_CLAMP          6     /* 横向速度夹幅（档/拍）                */
+
+/* ---------------- 3. 转向 ----------------
+ * e_pred 单位是"档位 x10"：0=正中，±10=偏一路，±20=偏两路（视场边缘）。
+ * steer 单位是"半差速"：left = v + steer，right = v - steer。
+ * e>0（线在右）-> steer>0 -> 左轮快 -> 车右转。 */
+#define LC_KP                 9     /* 比例：|e|=10 给 9                    */
+#define LC_KP_KNEE           12     /* 分段拐点：超过它加第二段斜率         */
+#define LC_KP_HI              6     /* 第二段斜率：|e|=20 时总共约 21      */
+#define LC_KD                 6     /* 阻尼：vel=1（档/拍）给 6            */
+#define LC_D_OUT_MAX         10     /* D 项限幅（安全帽）                   */
+#define LC_STEER_MAX         40     /* 转向总量限幅                         */
+#define LC_STEER_SLEW         6     /* 每拍最多变化多少（输出斜率限制）     */
+#define LC_WHEEL_MIN          6     /* 内轮至少保留的速度，防内轮掉进死区   */
+
+/* ---------------- 3.1 常驻差速偏置（治左右电机不对称）----------------
+ * 两个 TT 电机转速不可能完全一致，直道上即使 e=0 车也会缓慢偏航。
+ * 没有编码器，这个常值偏差只能靠反馈硬扛 —— 表现就是 0.5~1s 周期的画龙。
+ * LC_TRIM 把这部分"本来就该打的常驻差速"挪到前馈里，
+ * 反馈只管剩下的残差，摆动幅值会明显收窄。
+ *
+ * 标定方法（必做）：
+ *   1) LC_TRIM_X10 先填 0，烧录后在长直道上跑一次；
+ *   2) 停车后看串口打印的 "TRIM avg=xx"（直道段 steer 的平均值，x10）；
+ *   3) 把这个值原样填进 LC_TRIM_X10（符号相同），再跑一次确认 avg 接近 0。
+ * 例：avg=+18 表示车一直在往右打才能走直 -> 填 18。 */
+#define LC_TRIM_X10           0     /* 常驻差速偏置，x10（+20 = 常驻右打 2）*/
+
+/* ---------------- 4. 速度规划 ----------------
+ * v_target = v_cap - |e_pred|×LC_V_E_GAIN/10 - |vel|×LC_V_VEL_GAIN
+ * 再夹到 [LC_SPEED_MIN, v_cap]，并限制每拍加减速幅度。
+ * v_cap = 菜单速度 g_car_speed 夹到 LC_SPEED_CAP。 */
+#define LC_SPEED_CAP         30     /* 巡线速度上限（菜单设再高也只到这）
+                                     * 38 -> 30（2026-12-07）：实车跑过头 + 仍摆动，
+                                     * 先把速度降一档。速度一降，同样的延迟
+                                     * 吃掉的赛道距离按比例缩小。 */
+#define LC_SPEED_MIN         22     /* 巡线速度下限（内轮还能带动）           */
+#define LC_V_E_GAIN           7     /* |e| 每 10 降 7 速度（弯道收得更狠）   */
+#define LC_V_VEL_GAIN         2     /* |vel| 每 1 降 2 速度                  */
+#define LC_V_ACCEL            1     /* 每拍最多加速多少                     */
+#define LC_V_DECEL            3     /* 每拍最多减速多少（减要快）           */
+
+/* ---------------- 5. 虚拟里程计 ----------------
+ * 没有编码器，所以用"下发的速度"积分出走了多远。
+ * 标定：base=30 时实测约 0.4m/s，即每拍 4mm；
+ *       4mm / 30 = 0.133mm = 13.3 (x0.01mm)，取 133/10。
+ * 换电池/换轮子后要重新标这个值（跑固定距离数拍数）。 */
+#define LC_ODO_PER_SPEED     133    /* x0.01mm / 速度单位 / 拍              */
+
+/* ---------------- 6. 黑带：十字 / 起跑线 / 终点线 ----------------
+ * 横线与传感器阵列平行，压上去 5 路全黑 —— 十字、起跑线、终点线
+ * 在传感器上完全同构，只能靠"跑了多远"区分终点。
+ * !! LC_FINISH_MIN_ODO 必须现场标定 !!
+ *   跑完一整圈后看 OLED 上的里程（或串口打印），取 0.6 倍填进来。
+ *   半路十字就停 -> 调大；跑完不停绕第二圈 -> 调小。 */
+#define LC_BAND_MIN_CNT       5     /* 5 路全黑才算横线                     */
+#define LC_BAND_MIN_MS       25     /* 横线至少持续这么久（防单帧毛刺）     */
+#define LC_START_IGNORE_MS 3000     /* 发车 3s 内压到的横线是起跑线，不算终点*/
+#define LC_FINISH_MIN_ODO 600000    /* 跑够这么远（x0.01mm = 6m）才认终点   */
+#define LC_FINISH_FORCE_MS 120000   /* 兜底：120s 一定停，不许无限绕圈      */
+
+/* ---------------- 7. 全白成因 ----------------
+ * 同样是 5 路全白，四种成因动作完全相反，进入全白那一拍判一次：
+ *   起跑窗口 -> 直行找线
+ *   断路     -> 保持方向直行跨过去
+ *   直角     -> 先直行到拐角，再原地转向
+ *   折角     -> 内轮反转急转追线
+ *   其它     -> 兜底扫角 */
+#define LC_START_SEARCH_MS  800     /* 发车后这段时间内全白 = 还没压上线    */
+
+#define LC_GAP_MAX_E          5     /* 全白前 |e| 不超过它 = 直线进缺口     */
+#define LC_GAP_STRAIGHT_TICKS 15    /* 必须连续这么多拍(150ms) |e|<=LC_GAP_MAX_E
+                                     * 才允许判断路。
+                                     * !! 2026-12-07 新增 !!
+                                     * 原来只看"丢线前最后一拍的 |e|"，
+                                     * 结果车刚进弯、线还没滑出视场时
+                                     * 最后一次读到的 e 仍然很小 -> 弯道被
+                                     * 误判成断路 -> 车直行 260mm 冲出赛道。
+                                     * 弯道里不可能连续 150ms 偏差都这么小。 */
+#define LC_GAP_MAX_MM       220     /* 断路允许直行的最远距离
+                                     * （缺口 120mm + 前置 55mm + 45mm 余量）*/
+#define LC_GAP_STEER_MAX      8     /* 跨缺口时沿用上次转向，但最多带 8    */
+
+#define LC_CORNER_SEEN_MS   400     /* 距上次横线这么短时间内又全白 = 直角 */
+#define LC_CORNER_MAX_E       8     /* 判直角要求压线时 |e| 小（正对拐角）  */
+#define LC_CORNER_ADV_MM     60     /* 直角后先直行这么远（≈传感器前置）    */
+
+#define LC_EDGE_ENTER_E      15     /* 全白前 |e| 达到它 = 线从边缘溜走     */
+#define LC_EDGE_TURN_MS     150     /* 折角急转最长持续（超时转扫角）       */
+#define LC_EDGE_INNER       (-18)   /* 折角急转：内轮反转                   */
+#define LC_EDGE_OUTER        50     /* 折角急转：外轮速度                   */
+
+#define LC_SCAN_MS          600     /* 兜底扫角单向时长（约 300°）          */
+#define LC_SCAN_OUTER        55     /* 扫角外轮                             */
+#define LC_SCAN_INNER      (-25)    /* 扫角内轮反转（差速 110 -> 约 500°/s）*/
+#define LC_SCAN_TRIES         2     /* 两个方向各试一次，都找不到就放弃     */
+
+/* ---------------- 8. 圆环 ----------------
+ * 机制不是认形状，而是"分叉 -> 试错进环 -> 绕 -> 再遇分叉出环"。
+ * 分叉判据必须排除十字：十字是 5 路全黑，分叉是 3~4 路（两条线夹角小）。
+ * !! 第一次实车建议先设 LC_RING_ENTER_ENABLE=0，用串口确认分叉判据
+ *    不会误触发，再改成 1。误判会把车直接带进环里绕死。 */
+#define LC_RING_ENABLE        1     /* 圆环总开关                           */
+#define LC_RING_ENTER_ENABLE  0     /* 1 = 允许强制转向进环
+                                     * !! 2026-12-07 改成 0 !!
+                                     * 急弯上线是斜着穿过阵列的，18mm 的线
+                                     * 斜压在 48mm 跨度上完全可能盖住 3 路，
+                                     * 于是弯道被当成圆环分叉 -> 车去做 350ms
+                                     * 强制转向 -> 直接不会走弯道了。
+                                     * 等直线/弯道/十字/断路/直角都稳了，
+                                     * 再用串口确认分叉判据不会误触发，然后才开。 */
+#define LC_RING_JUNC_MIN_CNT  3     /* 分叉候选：压黑路数下限               */
+#define LC_RING_JUNC_MAX_CNT  4     /* 分叉候选：压黑路数上限（5 是十字）   */
+#define LC_RING_JUNC_TICKS    3     /* 候选至少持续 3 拍，滤单帧跳变        */
+#define LC_RING_JUNC_MAX_E    8     /* 分叉时 |e| 要小（正对分叉点）        */
+#define LC_RING_TURN_MS     350     /* 进环强制转向时长（约 60°）           */
+#define LC_RING_TURN_INNER    0     /* 进环：内轮停转                       */
+#define LC_RING_TURN_OUTER   55     /* 进环：外轮快                         */
+#define LC_RING_DIR_FIRST     1     /* 第一次试的方向：+1 右转 / -1 左转    */
+#define LC_RING_MIN_EDGES     2     /* 至少转过这么多个弯才允许出环         */
+#define LC_RING_EXIT_MASK_MM 300    /* 出环后屏蔽分叉的距离（直行离开）     */
+#define LC_RING_TIMEOUT_MM  6000    /* 进环后最远走这么远（防死循环）       */
+
+/* ---------------- 9. 日志与逐拍缓冲（诊断用，比赛前改回 0）----------------
+ * 控制在 SysTick 中断里跑，日志只占主循环：中断里绝不 printf。
+ * LC_TRACE_ENABLE=1 时每拍写一条，停车后由 main.c 的 Trace_Dump 一次倒出。 */
+#define LC_LOG_ENABLE         1
+#define LC_LOG_PERIOD_MS    100
+#define LC_TRACE_ENABLE       1
+#define LC_TRACE_LEN       1024     /* 1024 拍 × 10ms ≈ 10.2 秒             */
+#define LC_BLACK_LOG          1     /* 打印横线持续时长，标定 LC_BAND_MIN_MS*/
+#define LC_RING_LOG           0     /* 圆环事件日志（会阻塞中断，慎开）     */
+
+typedef enum
+{
+    LC_NORMAL = 0,   /* 正常循迹（含十字直行通过） */
+    LC_LOST   = 1,   /* 脱线找线                   */
+    LC_FINISH = 2,   /* 到达终点                   */
+    LC_GIVEUP = 3    /* 找线超时，放弃并停车       */
+} LC_State_t;
+
+typedef struct {
+    uint32_t t;      /* 距发车毫秒                                          */
+    int8_t   e;      /* 估计偏差 x10（已含提前量）                          */
+    int8_t   steer;  /* 实际下发半差速                                      */
+    int8_t   p;      /* P 项                                                */
+    int8_t   d;      /* D 项                                                */
+    uint8_t  cnt;    /* 压线路数                                            */
+    uint8_t  state;  /* LC_State_t                                          */
+} LC_TraceRec_t;     /* 12 字节 */
+
+extern LC_TraceRec_t     g_trace_buf[LC_TRACE_LEN];
+extern volatile uint32_t g_trace_total;  /* 累计拍数，兼作环形写指针 */
+extern volatile int8_t   g_line_snap_p;  /* 最近一拍 P 项            */
+extern volatile int8_t   g_line_snap_d;  /* 最近一拍 D 项            */
+
+/* 中断里写、主循环里读的控制快照（只用于日志，不参与控制） */
+extern volatile int16_t  g_line_snap_e;      /* 最近一次估计偏差 x10     */
+extern volatile int16_t  g_line_snap_steer;  /* 最近一次实际转向量       */
+extern volatile uint8_t  g_line_snap_cnt;    /* 本周期压线路数           */
+extern volatile uint8_t  g_line_snap_state;  /* LC_State_t               */
+extern volatile uint8_t  g_line_black_evt;   /* 1 = 刚结束一条横线       */
+extern volatile uint32_t g_line_black_ms;    /* 该横线持续时长(ms)       */
+extern volatile int16_t  g_line_snap_v;      /* 当前下发基础速度         */
+extern volatile int16_t  g_line_snap_vel;    /* 估计横向速度（档/拍）    */
+extern volatile uint32_t g_line_snap_odo;    /* 累计里程 x0.01mm         */
+extern volatile uint8_t  g_line_snap_elem;   /* 当前元素状态（调试用）   */
+
+/* 返回 1 表示本次是 10ms 控制节拍；SysTick 里据此立刻调用控制 */
+uint8_t    Line_TickIsr(void);
+void       Line_ControlReset(uint32_t now);
+LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right);
+LC_State_t Line_ControlState(void);
+int        Line_ControlErr(void);            /* 最近一次估计偏差（x10）        */
+uint32_t   Line_ControlBlackMs(uint32_t now);/* 当前横线已持续毫秒（标定用）  */
+int        Line_RunSpeed(void);              /* 巡线实际下发的速度            */
+uint32_t   Line_OdoMm(void);                 /* 已跑里程（mm），标定终点用    */
+int        Line_StraightSteerX10(void);      /* 直道段 steer 平均值（x10）
+                                               * 标定 LC_TRIM_X10 用，无样本返回 0 */
+
+#endif

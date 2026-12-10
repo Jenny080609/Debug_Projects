@@ -86,15 +86,124 @@ int fputc(int ch, FILE *f)
   return ch;
 }
 
-/* ================= 巡线全局状态 ================= */
-uint8_t  line_running     = 0;   /* 0=停车，1=跑圈中 */
-uint32_t line_start_tick  = 0;   /* 发车时刻（HAL_GetTick） */
-uint32_t line_ui_tick     = 0;   /* 100ms 显示计时 */
-uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒，整数显示，不依赖浮点 printf） */
-uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
+/* ================= 巡线全局状态 =================
+ * 控制已经在 SysTick 中断里执行（App_LineTickIsr），
+ * 下面这些变量会被中断读写，必须 volatile。 */
+volatile uint8_t  line_running     = 0;   /* 0=停车，1=跑圈中 */
+volatile uint32_t line_start_tick  = 0;   /* 发车时刻（HAL_GetTick） */
+volatile uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒） */
+volatile uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
+volatile uint8_t  line_event       = 0;   /* 中断置位：1=到终点 2=放弃，主循环处理 */
+uint32_t line_ui_tick              = 0;   /* 显示计时（只在主循环用） */
+#if LC_LOG_ENABLE
+static uint32_t line_log_tick      = 0;   /* 运行日志计时 */
+#endif
 
-/* 循迹的所有可调参数都移到了 line.h 的 LC_xxx，这里只留日志开关 */
-#define LINE_DEBUG_LOG          0     /* 1=串口输出巡线日志 */
+/* 循迹的所有可调参数都移到了 line.h 的 LC_xxx，这里只留旧的调试开关 */
+#define LINE_DEBUG_LOG          0     /* 1=串口输出巡线日志（已由 LC_LOG_ENABLE 取代） */
+
+/* ==================================================================
+ * 10ms 巡线控制：由 SysTick 中断直接调用。
+ * 放在中断里，OLED / 串口 / 按键再慢也推不后控制节拍。
+ * 这里绝对不能 printf / HAL_Delay：结束事件只置标志，由主循环做蜂鸣和打印。
+ * ================================================================== */
+void App_LineTickIsr(void)
+{
+    const char *s;
+    int        sp_l = 0, sp_r = 0;
+    LC_State_t st;
+
+    if (!line_running) return;
+
+    s  = Line_ReadSensors();
+    st = Line_ControlStep(s, HAL_GetTick(), &sp_l, &sp_r);
+
+    g_line_snap_steer = (int16_t)((sp_l - sp_r) / 2);
+    g_line_snap_state = (uint8_t)st;
+
+#if LC_TRACE_ENABLE
+    {
+        /* 写在自增之前：第 1 条记录落在下标 0，环形缓冲不留空槽 */
+        uint16_t w = (uint16_t)(g_trace_total % LC_TRACE_LEN);
+        LC_TraceRec_t *r = &g_trace_buf[w];
+
+        r->t     = (uint16_t)(HAL_GetTick() - line_start_tick);
+        r->e     = (int8_t)g_line_snap_e;
+        r->steer = (int8_t)((sp_l - sp_r) / 2);
+        r->p     = g_line_snap_p;
+        r->d     = g_line_snap_d;
+        r->v     = (int8_t)g_line_snap_v;
+        r->l     = (int8_t)sp_l;
+        r->r     = (int8_t)sp_r;
+        r->cnt   = g_line_snap_cnt;
+        r->state = (uint8_t)st;
+
+        g_trace_total++;                       /* 已写条数，兼作环形写指针 */
+    }
+#endif
+
+    if (st == LC_FINISH || st == LC_GIVEUP)
+    {
+        Motor_Stop();                          /* 到终点 / 找线超时：停车 */
+        line_lap_ms     = HAL_GetTick() - line_start_tick;
+        line_running    = 0;
+        line_end_reason = (st == LC_FINISH) ? 1 : 2;
+        line_event      = (st == LC_FINISH) ? 1 : 2;
+    }
+    else
+    {
+        Motor_Set(sp_l, sp_r);                 /* 比例差速输出 */
+    }
+}
+
+#if LC_TRACE_ENABLE
+/* 停车后把逐拍缓冲一次性倒出。
+ * 输出是可直接粘进 Excel / Python 的 CSV，列定义见表头那一行。
+ *
+ * 波特率与耗时：
+ *   9600   1024 行 × 约 30 字节 ≈ 31KB ≈ 32 秒
+ *   115200 同样的量约 2.7 秒（调试请改下面的 UART_BAUD_LINE）
+ * 环形缓冲：先算出有效条数和起始下标，再按时间顺序回绕输出。 */
+static void Trace_Dump(void)
+{
+    uint32_t total = g_trace_total;
+    uint16_t n     = (total < LC_TRACE_LEN) ? (uint16_t)total : LC_TRACE_LEN;
+    /* total = 已写条数。没绕圈时数据在 0..total-1；绕圈后最老的一条在
+     * total % LEN。第一版这里写成 +1，因为写指针是"先自增再取模"，
+     * 现在自增挪到了写之后，起点就是纯取模。 */
+    uint16_t start = (total <= LC_TRACE_LEN) ? 0U : (uint16_t)(total % LC_TRACE_LEN);
+    uint16_t i;
+
+    printf("TRACE n=%u total=%lu\r\n", (unsigned)n, (unsigned long)total);
+    printf("t,e,steer,p,d,v,l,r,cnt,state\r\n");
+
+    for (i = 0; i < n; i++)
+    {
+        const LC_TraceRec_t *r = &g_trace_buf[(uint16_t)((start + i) % LC_TRACE_LEN)];
+        printf("%u,%d,%d,%d,%d,%d,%d,%d,%u,%u\r\n",
+               (unsigned)r->t, (int)r->e, (int)r->steer,
+               (int)r->p, (int)r->d, (int)r->v, (int)r->l, (int)r->r,
+               (unsigned)r->cnt, (unsigned)r->state);
+    }
+    printf("TRACE END\r\n");
+}
+#endif
+
+/* 圈末质量指标：调参的"裁决函数"。
+ * 每次停车打印一行，单变量对比时只看这一行，不要靠眼睛看车。
+ *   rms_e  偏差 RMS（x10）：摆动幅度，越小越贴线
+ *   osc    e 过零次数：同样时间内摆了几下
+ *   sat    转向打到内轮余量的拍数占比
+ *   trim   自适应 trim（x100），不是 0 说明左右轮真的不对称
+ *   odo    本圈虚拟里程，用来标定 LC_FINISH_MIN_ODO */
+static void Print_LineScore(void)
+{
+    int n, rms, osc, sat, trim;
+
+    Line_Score(&n, &rms, &osc, &sat, &trim);
+    printf("SCORE n=%d rms_e=%d osc=%d sat=%d%% trim=%d odo=%lu mm\r\n",
+           n, rms, osc, sat, trim, (unsigned long)Line_OdoMm());
+}
 /* USER CODE END 0 */
 
 /**
@@ -178,6 +287,7 @@ int main(void)
             case 0: sys_state = MENU_LED;  break;
             case 1: sys_state = MENU_INFO; break;
             case 2: Motor_Stop();          /* 进巡线界面先确保电机停转 */
+                    Line_ControlReset(HAL_GetTick());   /* 清掉上一轮状态，别残留 FINISH */
                     sys_state = MODE_LINE; break;
             case 3: sys_state = MENU_EXT;  /* 进拓展子菜单，光标回到第一项 */
                     ext_cursor = 0;        break;
@@ -244,27 +354,45 @@ int main(void)
         if (key == 1 && line_running == 0)      /* 按键1：开始巡线 */
         {
           Beep_Once();                          /* 先鸣叫（阻塞 100ms），再起跑 */
+          /* 先复位、再放行中断控制：否则复位完成前的一个节拍会用到旧状态 */
+          __disable_irq();
           line_start_tick  = HAL_GetTick();     /* 响完再计时，成绩不含蜂鸣器 */
-          line_running     = 1;
-          line_ui_tick     = 0;                 /* 立即刷新界面 */
-          line_slow_tick   = 0;
           line_lap_ms      = 0;
           line_end_reason  = 0;
-          Line_ControlReset(line_start_tick);   /* 状态机 + 10ms 节拍全部复位 */
+          line_event       = 0;
+          Line_ControlReset(line_start_tick);   /* 状态机复位 */
+#if LC_TRACE_ENABLE
+          g_trace_total = 0;
+#endif
+          line_running     = 1;
+          __enable_irq();
+          line_ui_tick     = 0;                 /* 立即刷新界面 */
+          line_slow_tick   = 0;
           printf("LINE START\r\n");
         }
         else if (key == 4)                      /* 按键4：强制停车并退出 */
         {
+          uint8_t was_running;
+
+          /* 先关中断控制再停车：避免中断里刚算完的 Motor_Set 又把车开起来 */
+          __disable_irq();
+          was_running  = line_running;
+          line_running = 0;
+          __enable_irq();
           Motor_Stop();
 
-          if (line_running)                     /* 中途手动停止，记录已用时 */
+          if (was_running)                      /* 中途手动停止，记录已用时 */
           {
             line_lap_ms = HAL_GetTick() - line_start_tick;
             printf("LINE ABORT: %lu ms\r\n", (unsigned long)line_lap_ms);
+            Print_LineScore();
+#if LC_TRACE_ENABLE
+            Trace_Dump();
+#endif
           }
 
-          line_running    = 0;
           line_end_reason = 0;                  /* 手动停不算跑完 */
+          line_event      = 0;
           sys_state = MENU_MAIN;
           Refresh_Display();
         }
@@ -376,42 +504,50 @@ int main(void)
     /* 7. 巡线任务：10ms 采样控制，100ms 刷新显示 */
     if (sys_state == MODE_LINE)
     {
-      /* --- 10ms：采样 + 控制（节拍由 SysTick 每 10ms 置位） --- */
-      if (line_running && g_line_tick)
+      /* 控制（采样 + PID + 差速输出）已经在 SysTick 中断里执行，
+       * 主循环这里只处理"慢"动作：结束事件、日志、显示。 */
+      /* --- 结束事件：由中断置位，这里只做蜂鸣、打印、刷屏 --- */
+      if (line_event)
       {
-        const char *s;
-        int        sp_l = 0, sp_r = 0;
-        LC_State_t st;
+        uint8_t ev = line_event;
 
-        g_line_tick = 0;                         /* 消费掉本周期节拍 */
-
-        s  = Line_ReadSensors();                 /* 本周期只读一次传感器 */
-        st = Line_ControlStep(s, HAL_GetTick(), &sp_l, &sp_r);
-
-        if (st == LC_FINISH || st == LC_GIVEUP)
-        {
-          Motor_Stop();                          /* 到终点 / 找线超时：停车 */
-          line_lap_ms     = HAL_GetTick() - line_start_tick;
-          line_running    = 0;
-          line_ui_tick    = 0;
-          line_slow_tick  = 0;                   /* 立即刷新最终画面 */
-          line_end_reason = (st == LC_FINISH) ? 1 : 2;
-          Beep_Once();
-          printf("LINE END: %s %lu ms\r\n",
-                 (st == LC_FINISH) ? "FINISH" : "LOST",
-                 (unsigned long)line_lap_ms);
-        }
-        else
-        {
-          Motor_Set(sp_l, sp_r);                 /* 比例差速输出 */
-        }
+        line_event     = 0;
+        line_ui_tick   = 0;
+        line_slow_tick = 0;                      /* 立即刷新最终画面 */
+        Beep_Once();
+        printf("LINE END: %s %lu ms\r\n",
+               (ev == 1) ? "FINISH" : "LOST",
+               (unsigned long)line_lap_ms);
+        Print_LineScore();
+#if LC_TRACE_ENABLE
+        Trace_Dump();
+#endif
       }
 
-      /* --- 计时行：跑圈中 300ms 刷一次，停车后 100ms ---
-       * OLED 走软件 I2C，一行 16 个字符约 6ms。100ms 刷一次就是 6% 的
-       * CPU 时间被阻塞，而控制节拍只有 10ms，等于每 10 次控制就有 1 次被推后。
-       * 跑圈中降到 300ms，把这条干扰压到 2% 以下。 */
-      if ((HAL_GetTick() - line_ui_tick) >= (line_running ? 300UL : 100UL))
+      /* --- 运行日志：控制已在中断里，打印只占主循环，不再影响控制节拍 --- */
+#if LC_LOG_ENABLE
+      if (line_running &&
+          (HAL_GetTick() - line_log_tick) >= LC_LOG_PERIOD_MS)
+      {
+        line_log_tick = HAL_GetTick();
+        printf("e%d c%d s%d st%d\r\n",
+               (int)g_line_snap_e, (int)g_line_snap_cnt,
+               (int)g_line_snap_steer, (int)g_line_snap_state);
+      }
+#endif
+#if LC_BLACK_LOG
+      if (g_line_black_evt)
+      {
+        g_line_black_evt = 0;
+        printf("B%lu\r\n", (unsigned long)g_line_black_ms);
+      }
+#endif
+
+      /* --- 计时行：跑圈中 1000ms 刷一次，停车后 100ms ---
+       * OLED 走软件 I2C，一行 16 个字符约 6ms。跑圈中每刷一次就推后
+       * 一个 10ms 控制节拍 —— 这是周期性的相位扰动，会把 PID 激出拍频。
+       * 跑圈中降到 1s，把这条干扰压到 0.6% 以下。 */
+      if ((HAL_GetTick() - line_ui_tick) >= (line_running ? 1000UL : 100UL))
       {
         char buf[24];
         uint32_t now, ms;
@@ -459,7 +595,7 @@ int main(void)
          * "迟钝一下再猛修一下"，和 PID 形成拍频，现场看就是车在抖。
          * 停车时刷新没有这个代价，而且正好用来静态核对传感器方向。
          */
-        if ((now - line_slow_tick) >= 300)
+        if (!line_running && (now - line_slow_tick) >= 300)
         {
           const char *s;
           int e, ae;
@@ -618,7 +754,12 @@ static void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  huart1.Init.BaudRate = 9600;
+  /* 串口波特率：HC-06 蓝牙被锁死在 9600，比赛和蓝牙调试必须用 9600。
+   * 但 9600 下逐拍 CSV（1024 行）要导 30 秒，单变量调参的循环会慢到没法忍。
+   * 用 USB-TTL 直连（拔掉蓝牙）调试时，把下面改成 115200，导出降到 3 秒内。
+   * !! 改这里的同时，串口助手也要改成 115200 !! */
+#define UART_BAUD_LINE   9600     /* 调试可改 115200 */
+  huart1.Init.BaudRate = UART_BAUD_LINE;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
@@ -653,11 +794,13 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_5, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_5, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15
-                          |GPIO_PIN_8, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_RESET);
+
+  /* PB8 蜂鸣器为低电平触发：先写高电平，确保一上电绝对不响 */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6|GPIO_PIN_7, GPIO_PIN_SET);
@@ -683,14 +826,20 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB12 PB13 PB14 PB15
-                           PB8 */
-  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15
-                          |GPIO_PIN_8;
+  /*Configure GPIO pins : PB12 PB13 PB14 PB15 电机方向控制 */
+  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PB8 蜂鸣器，单独初始化，推挽输出，默认高电平（不响） */
+  GPIO_InitStruct.Pin = GPIO_PIN_8;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);   /* 配置完再确认一次高电平 */
 
   /*Configure GPIO pins : PB6 PB7 */
   GPIO_InitStruct.Pin = GPIO_PIN_6|GPIO_PIN_7;

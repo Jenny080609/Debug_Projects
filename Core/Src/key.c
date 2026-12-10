@@ -25,10 +25,20 @@ static uint8_t Key_Read_Pin(void)
 uint8_t Key_Scan(void)
 {
     static uint8_t key_last = 0;   /* 上一次稳定后的按键状态 */
+    static uint8_t key_init = 0;   /* 0 = 还没采过样 */
     uint8_t key_now;
     uint8_t key_ok;
 
     key_now = Key_Read_Pin();          /* 第一次读 */
+
+    /* 上电第一次只记录状态、不返回按键：否则开机时按住任何键，
+     * key_last 还是初值 0，会被当成"刚按下"执行一次菜单动作。 */
+    if (!key_init)
+    {
+        key_init = 1;
+        key_last = key_now;
+        return 0;
+    }
 
     if (key_now == key_last)           /* 和上次一样，没有新动作 */
         return 0;

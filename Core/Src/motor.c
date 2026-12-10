@@ -34,13 +34,13 @@ static int limit_speed(int s)
 static void set_one_motor(GPIO_TypeDef *in1_port, uint16_t in1_pin,
                           GPIO_TypeDef *in2_port, uint16_t in2_pin,
                           TIM_HandleTypeDef *htim, uint32_t channel,
-                          int speed)
+                          int speed, int min_drive)
 {
     speed = limit_speed(speed);
 
 #if MOTOR_LINEARIZE
     /* ---------- 执行器线性化（死区补偿） ----------
-     * 直流减速电机在 duty < MOTOR_MIN_DRIVE 时堵转不转，转速与 (duty − 死区)
+     * 直流减速电机在 duty < min_drive 时堵转不转，转速与 (duty − 死区)
      * 近似成正比。这里做逆变换，让"指令值"真正等于"转速百分比"：
      *     指令 0   -> 停止
      *     指令 1   -> 死区+1（刚好能转的最慢速度）
@@ -48,17 +48,18 @@ static void set_one_motor(GPIO_TypeDef *in1_port, uint16_t in1_pin,
      * 好处：Kp 才有物理意义；差速不会被"硬抬到 25"吃掉；
      *       低速不再半转半不转，转弯和找线都变干脆。
      * 注意 0 必须保持 0，否则停车失效。
+     * !! min_drive 由调用方按左右轮分别传入（见 Motor_Set）!!
      */
     if (speed > 0)
-        speed = MOTOR_MIN_DRIVE +
-                (MOTOR_SPEED_MAX - MOTOR_MIN_DRIVE) * speed / MOTOR_SPEED_MAX;
+        speed = min_drive +
+                (MOTOR_SPEED_MAX - min_drive) * speed / MOTOR_SPEED_MAX;
     else if (speed < 0)
-        speed = -(MOTOR_MIN_DRIVE +
-                  (MOTOR_SPEED_MAX - MOTOR_MIN_DRIVE) * (-speed) / MOTOR_SPEED_MAX);
+        speed = -(min_drive +
+                  (MOTOR_SPEED_MAX - min_drive) * (-speed) / MOTOR_SPEED_MAX);
 #else
     /* 旧行为：非零速度硬抬到死区上限 */
-    if (speed > 0 && speed < MOTOR_MIN_DRIVE) speed = MOTOR_MIN_DRIVE;
-    if (speed < 0 && speed > -MOTOR_MIN_DRIVE) speed = -MOTOR_MIN_DRIVE;
+    if (speed > 0 && speed < min_drive) speed = min_drive;
+    if (speed < 0 && speed > -min_drive) speed = -min_drive;
 #endif
 
     if (speed > 0)                          /* 正转 */
@@ -134,9 +135,11 @@ void Motor_Init(void)
  *   左右差速当场归零。而发车后的那 250ms 恰恰是最需要差速
  *   把车头掰回线上的窗口 —— 车会笔直冲出去，等 PID 反应过来
  *   线已经在视场外了。现场表现就是"一发车就乱走"。
- * 现在改成加性助推：boost 只把较大的那一轮顶到 MOTOR_KICK_SPEED，
- * 另一轮加同样多的量，(right - left) 这个差速原封不动。
- * ============================================ */
+ * 现在改成加性助推：boost 只给一个固定增量（MOTOR_KICK_BOOST_MAX），
+ * 两轮加同样多的量，(right - left) 这个差速原封不动。
+ * !! 2026-12-08 再次收紧：旧版 boost = 100 - big，巡线 30 会被顶成 100/100，
+ *    60ms 的全速脉冲约冲出 78mm，是直道"跑过头"的直接原因。
+ *    现在固定 +25，只够顶穿静摩擦，不改变行驶意图。 */
 static int      s_prev_left  = 0;
 static int      s_prev_right = 0;
 static uint32_t s_kick_tick  = 0;   /* 0 = 未在助推 */
@@ -169,7 +172,10 @@ void Motor_Set(int left, int right)
                  * 少了 (left != 0 || right != 0) 这个条件，助推的 60ms 内调用
                  * Motor_Stop() 会被算成 big=0、boost=100，停车变成两轮全速冲。 */
                 int big   = (left > right) ? left : right;
-                int boost = MOTOR_KICK_SPEED - big;
+                int boost = MOTOR_KICK_BOOST_MAX;
+
+                if (big + boost > MOTOR_SPEED_MAX)     /* 别顶爆 100 */
+                    boost = MOTOR_SPEED_MAX - big;
 
                 if (boost > 0)                     /* 两轮同加 -> 差速不变 */
                 {
@@ -181,9 +187,9 @@ void Motor_Set(int left, int right)
     }
 
     set_one_motor(AIN1_PORT, AIN1_PIN, AIN2_PORT, AIN2_PIN,
-                  &htim3, TIM_CHANNEL_1, left);     /* A 路 = 左轮 */
+                  &htim3, TIM_CHANNEL_1, left, MOTOR_MIN_DRIVE_L);   /* A 路 = 左轮 */
     set_one_motor(BIN1_PORT, BIN1_PIN, BIN2_PORT, BIN2_PIN,
-                  &htim3, TIM_CHANNEL_2, right);    /* B 路 = 右轮 */
+                  &htim3, TIM_CHANNEL_2, right, MOTOR_MIN_DRIVE_R);  /* B 路 = 右轮 */
 
     s_prev_left  = left;
     s_prev_right = right;

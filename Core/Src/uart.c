@@ -221,8 +221,9 @@ static char       s_bt_cmd   = 0;         /* 最近一条指令   */
  */
 #define BT_KICK_MS      100
 #define BT_KICK_PEAK     70
-#define BT_MIN_SPEED     35   /* 遥控最低速度：设定值 0 会被兜到这里，
-                               * 否则助推结束后只剩 20（占空比 40%），落地容易再次停住 */
+#define BT_MIN_SPEED     35   /* 遥控最低速度：设定值 0 会被兜到这里。
+                               * 太低的话弧形转弯的内侧轮会被电机死区吃掉，
+                               * 车看起来不是"在转"而是"歪着走" */
 
 static int      s_bt_out       = 0;   /* 当前实际下发的速度幅值 */
 static uint32_t s_bt_kick_tick = 0;   /* 0 = 不在起步助推期     */
@@ -253,7 +254,7 @@ const char *BT_StateName(BT_State_t st)
 /* 遥控速度：夹在 [BT_MIN_SPEED, LC_SPEED_CAP]。
  * 下限不是为了"越不过电机死区"—— MOTOR_LINEARIZE=1 时任何非零指令
  * 都会被映射到 >= MOTOR_MIN_DRIVE，死区在线性化里已经补偿掉了。
- * 真正的理由有两条：v 太小时内轮反转量 -(v/2) 太小、车看着像"歪着走"；
+ * 真正的理由有两条：v 太低时弧形转弯的内侧轮会被死区吃掉、车看着像"歪着走"；
  * 而且助推结束落到 40% 占空比时，重载车容易再次停住。 */
 static int BT_Speed(void)
 {
@@ -272,25 +273,33 @@ int BT_GetSpeed(void)
 }
 
 /* 按"状态 + 速度幅值"下发左右轮。
- * 抽出来是因为起步助推和正常行驶必须共用同一套映射。 */
+ * 抽出来是因为起步助推和正常行驶必须共用同一套映射。
+ *
+ * 转弯走弧形：两轮都正转，只把内侧降速，车边走边转，不会原地打圈。
+ * 内侧取 v/3 —— 想更急就改成 v/2，想更平缓就 v/4；
+ * 再小就会被电机死区（MOTOR_MIN_DRIVE=25）吃掉，看起来像单轮拖着走。 */
 static void BT_Output(BT_State_t st, int v)
 {
-    int inner = -(v / 2);      /* 转弯内侧轮反转一半 */
+    int inner = v / 3;         /* 转弯内侧轮降速 */
 
     switch (st)
     {
         case BT_FWD:   Motor_Set( v,  v);      break;
         case BT_BACK:  Motor_Set(-v, -v);      break;
-        case BT_LEFT:  Motor_Set(inner,  v);   break;   /* 左轮反转，右轮正转 */
-        case BT_RIGHT: Motor_Set( v, inner);   break;   /* 左轮正转，右轮反转 */
+        case BT_LEFT:  Motor_Set(inner,  v);   break;   /* 左轮慢、右轮快 -> 向左弧线 */
+        case BT_RIGHT: Motor_Set( v, inner);   break;   /* 左轮快、右轮慢 -> 向右弧线 */
         default:       Motor_Stop();           break;
     }
 }
 
-/* 把某个状态真正落到电机上：先给起步助推，BT_Task 到点后落回目标速度 */
+/* 把某个状态真正落到电机上：只有"从静止起步"才给助推，
+ * BT_Task 到点后落回目标速度。
+ * 必须只在 STOP -> 运动 时助推：App 会持续重发同一条指令，
+ * 每条都重启助推会让车速在 70 和目标速度之间以 ~5Hz 来回跳。 */
 static void BT_Apply(BT_State_t st)
 {
-    int v = BT_Speed();
+    int     v         = BT_Speed();
+    uint8_t from_stop = (s_bt_state == BT_STOP);
 
     s_bt_state = st;
 
@@ -302,8 +311,17 @@ static void BT_Apply(BT_State_t st)
         return;
     }
 
-    s_bt_out       = (v > BT_KICK_PEAK) ? v : BT_KICK_PEAK;
-    s_bt_kick_tick = HAL_GetTick();
+    if (from_stop)
+    {
+        s_bt_out       = (v > BT_KICK_PEAK) ? v : BT_KICK_PEAK;
+        s_bt_kick_tick = HAL_GetTick();
+    }
+    else
+    {
+        s_bt_out       = v;          /* 已经在动：直接按目标速度，不重复助推 */
+        s_bt_kick_tick = 0;
+    }
+
     BT_Output(st, s_bt_out);
 }
 
@@ -435,6 +453,18 @@ void BT_Task(void)
         s_bt_out       = BT_Speed();
         BT_Output(s_bt_state, s_bt_out);
     }
+
+#if BT_LINK_TIMEOUT_MS > 0
+    /* 链路看门狗（锁存模式下的断连保护）。
+     * 用"最后一个字节"而不是"最后一条有效指令"：锁存时指令只来一次，
+     * 拿指令计时会让车必然在 N 秒后自己停 —— 那就回到"只走一段"了。 */
+    if (s_bt_state != BT_STOP &&
+        (HAL_GetTick() - rx_last_tick) >= BT_LINK_TIMEOUT_MS)
+    {
+        BT_Apply(BT_STOP);
+        printf("BT: STOP (link lost)\r\n");
+    }
+#endif
 
 #if BT_TIMEOUT_MS > 0
     /* 只看"最后一条有效指令"的时刻。

@@ -1,4 +1,3 @@
-#include <stdio.h>
 #include "line.h"
 #include "motor.h"
 
@@ -67,93 +66,125 @@ const char *Line_ReadSensors(void)
 }
 
 /* ==================================================================
- * 循迹控制（阶段 1 升级版）
- *
- * 核心：位置式 PID（P + I + D）。
- *   偏差 err  = Σ(权重 × 是否压黑) / 压线路数    -> 车偏了多少 + 偏哪边
- *   比例 P    = Kp × (err − 死区)                -> 偏得越多，修得越多
- *   积分 I    = Ki × Σerr（限幅）                -> 消掉弯道上的恒定偏差
- *   微分 D    = Kd × d(err)/dt（dt 归一化+限幅） -> 抵消车头惯性，抑制过冲
- *   转向 steer = P + I + D（再限幅）
- *   左轮 = 基准 + steer ，右轮 = 基准 − steer    -> 永远只有"差速"，不反转
- *
- * 为什么要加 I：纯 P 在定半径弯道上必须靠"一直偏一点"才能维持转向，
- * 车会稳定贴在外沿约 5mm，看起来就是"沿不准"。I 把这个稳态误差补掉。
- *
- * 状态机全部改成事件驱动：看传感器退出，不再用固定时间猜。
+ * 控制快照（中断写、主循环读，只用于日志和 OLED，不参与控制）
+ * ================================================================== */
+volatile int16_t  g_line_snap_e     = 0;
+volatile int16_t  g_line_snap_steer = 0;
+volatile uint8_t  g_line_snap_cnt   = 0;
+volatile uint8_t  g_line_snap_state = 0;
+volatile uint8_t  g_line_black_evt  = 0;
+volatile uint32_t g_line_black_ms   = 0;
+volatile int16_t  g_line_snap_v     = 0;
+volatile int16_t  g_line_snap_vel   = 0;
+volatile uint32_t g_line_snap_odo   = 0;
+volatile uint8_t  g_line_snap_elem  = 0;
+
+#if LC_TRACE_ENABLE
+LC_TraceRec_t     g_trace_buf[LC_TRACE_LEN];
+volatile uint32_t g_trace_total = 0;
+volatile int8_t   g_line_snap_p = 0;
+volatile int8_t   g_line_snap_d = 0;
+#endif
+
+/* ==================================================================
+ * 内部状态
  * ================================================================== */
 
-volatile uint8_t g_line_tick = 0;   /* 10ms 节拍标志（SysTick 置位） */
-
-static LC_State_t s_state;          /* 当前状态                 */
-static uint32_t   s_state_tick;     /* 进入当前状态的时刻       */
-static uint32_t   s_start_tick;     /* 发车时刻                 */
-static uint32_t   s_black_tick;     /* 黑带起始时刻，0 = 当前不是黑带 */
-static uint32_t   s_saw_black;      /* 最近一次看到 5 路全黑的时刻，0 = 还没见过 */
-static int        s_err;            /* 最近一次偏差（x10）      */
-static int        s_last_err;       /* 丢线前的最后一次偏差     */
-static int        s_dir;            /* 找线方向：+1 右，-1 左   */
-static uint8_t    s_white_cnt;      /* 连续全白次数（丢线消抖） */
-static uint32_t   s_white_tick;     /* 全白起始时刻，0 = 当前不是全白 */
-static uint8_t    s_white_cause;    /* 本次全白的成因，进入时判一次（WC_xxx）*/
-static uint8_t    s_last_cnt;       /* 最后一次有线的压黑路数，供成因判定     */
-static int        s_last_steer;     /* 上一次正常循迹的转向量   */
-static int        s_prev_e;         /* 上一次偏差，用于算微分   */
-static int        s_de;             /* 低通滤波后的偏差变化率   */
-static int        s_int_x10;        /* 积分累加器（x10 精度，防整数截断丢失） */
-static uint32_t   s_last_call;      /* 上一次进入控制函数的时刻，用于 dt 归一化 */
-
-/* ---- 终点判定 ---- */
-static uint8_t    s_black_ignore;   /* 1 = 当前这根黑带是发车时的起跑线，不算终点 */
-
-/* ---- 丢线轮次 ---- */
-static uint8_t    s_lost_round;     /* 三段搜索已经重复了几轮 */
-
-/* ---- 极限转向（直角 / 折线 / 尖角）---- */
-static uint8_t    s_limit;          /* 1 = 正在极限转向（内轮停转急转） */
-static uint32_t   s_limit_tick;     /* 进入极限转向的时刻           */
-static int        s_limit_sign;     /* 进入时的偏差符号，用来识别"转过头" */
-static int        s_last_abs_e;     /* 上一次的 |偏差|，用来判断"线是否从边缘掉出去" */
-static uint8_t    s_limit_cnt;      /* 连续满足进入条件的节拍数（去抖） */
-/* ---- 环岛（数边法）----
- * 接点分叉 -> 边数清零 -> 每转一次急弯 +1 -> 再次遇到接点就直行出环。
- * 各环角数不同（六边形中途 5 个、八边形 8 个），所以出口用"再次遇到接点"
- * 而不是"数到固定值"，三种环岛共用一套逻辑。
- */
-static uint8_t    s_ring_mode;        /* 0=不在环岛里  1=正在数边            */
-static uint8_t    s_ring_edges;       /* 已数到的顶点数                      */
-static uint32_t   s_ring_enter_tick;  /* 进环时刻，兜底超时用（必须 32 位）   */
-static uint32_t   s_ring_exit_tick;   /* 出环强制直行的起始时刻，0 = 无       */
-static int8_t     s_ring_dir;         /* 进环方向：+1 右转 / -1 左转          */
-static uint8_t    s_ring_turn;        /* 1 = 正在执行"强制转向进环"           */
-static uint32_t   s_ring_turn_tick;   /* 强制转向的起始时刻                   */
-static uint8_t    s_junc_cnt;         /* 接点候选已持续的节拍数               */
-static uint8_t    s_was_white;        /* 上一拍是否全白，数边靠这个边沿       */
-
-/* ---- 探针：接点/直角事件统计（只打印，不驱动车轮）----
- * 逐拍 printf 一行阻塞约 2.8ms，控制节拍才 10ms，所以改成"一段结束后汇总一行"。
- * 仅在 LC_RING_LOG=1 时编译；日志关闭后这些变量没有引用，包进 #if 可消掉
- * ARMCC 的 #177-D "declared but never referenced" 警告。
- */
-#if LC_RING_LOG
-static uint8_t    s_probe_active;     /* 1 = 正在一段 cnt>=3 里               */
-static uint8_t    s_probe_frames;     /* 这段持续了几拍                       */
-static int8_t     s_probe_peak;       /* 这段里 cnt 的最大值（区分十字=5）    */
-static int        s_probe_e;          /* 这段里幅度最大的 e（带符号）         */
-#endif
-/* 全白成因（进入全白的第一拍判定一次，之后整段沿用，不再改判） */
+/* 元素状态：同一时刻只有一个生效 */
 enum
 {
-    WC_START = 0,   /* 发车窗口内，还没压上起跑线 */
-    WC_GAP,         /* 断路缺口：直线进入的         */
-    WC_CORNER,      /* 直角 / T 型：刚压过一条横线  */
-    WC_EDGE         /* 折角：线从视场边缘溜走的     */
+    EL_NORMAL = 0,   /* 正常循迹                                   */
+    EL_START,        /* 发车窗口内全白：直行找线                    */
+    EL_CROSS,        /* 横线 / 十字：保持方向直行通过               */
+    EL_GAP,          /* 断路：保持方向直行跨过                      */
+    EL_CORNER_ADV,   /* 直角：先直行到拐角（传感器前置距离）        */
+    EL_EDGE,         /* 折角：内轮反转急转追线                      */
+    EL_SCAN,         /* 兜底扫角（两个方向各试一次）                */
+    EL_RING_TURN,    /* 圆环：强制转向进环                          */
+    EL_RING_TRACK,   /* 圆环：绕环循迹                              */
+    EL_RING_EXIT     /* 圆环：出环后屏蔽分叉                        */
 };
 
-/* 巡线基准速度：把菜单值夹在 [LC_SPEED_MIN, LC_SPEED_CAP] 之间。
- * 这样即使 Flash 里存着 60、70，巡线实际也只用 LC_SPEED_CAP，
+/* 全白成因（进入全白那一拍判一次，之后整段沿用） */
+enum
+{
+    WC_START = 0,    /* 发车窗口内，还没压上线       */
+    WC_CORNER,       /* 刚压过一条横线又全白 = 直角  */
+    WC_EDGE,         /* 线从视场边缘溜走 = 折角      */
+    WC_GAP,          /* 直线进入缺口 = 断路          */
+    WC_SCAN          /* 其它，兜底扫角               */
+};
+
+static LC_State_t s_state;          /* 对外状态（LC_xxx）                  */
+static uint8_t    s_elem;           /* 当前元素状态（EL_xxx）              */
+static uint32_t   s_elem_tick;      /* 进入当前元素状态的时刻              */
+static uint32_t   s_elem_odo;       /* 进入当前元素状态时的里程            */
+
+static uint32_t   s_start_tick;     /* 发车时刻                            */
+static uint32_t   s_odo_c;          /* 累计里程 x0.01mm                    */
+static int        s_v_out;          /* 当前下发的基础速度                  */
+static int        s_v_cap;          /* 速度上限（菜单值夹到 LC_SPEED_CAP） */
+
+/* α-β 位置估计器 */
+static int32_t    s_pos_x16;        /* 位置（档位 x10，再 x16 定点）       */
+static int32_t    s_vel_x16;        /* 横向速度（档位 x10 / 拍，x16 定点） */
+static uint8_t    s_est_init;       /* 估计器是否已初始化                  */
+
+/* 传感器历史 */
+static int        s_e_raw;          /* 本拍原始偏差                        */
+static int        s_last_e;         /* 最后一次压到线时的偏差              */
+static uint8_t    s_last_cnt;       /* 最后一次压到线时的路数              */
+static uint32_t   s_white_tick;     /* 全白起始时刻，0 = 当前不是全白      */
+static uint32_t   s_white_odo;      /* 全白起始时的里程                    */
+static uint8_t    s_white_cause;    /* 本次全白的成因                      */
+static uint16_t   s_straight_ticks; /* 连续 |e|<=LC_GAP_MAX_E 的拍数，
+                                     * 判断路用：全白前必须是直线进来的    */
+
+/* 直道段 steer 统计：标定 LC_TRIM_X10 用 */
+static int32_t    s_str_sum;        /* 直道段 steer 累加                   */
+static uint32_t   s_str_cnt;        /* 直道段样本数                        */
+
+/* 自适应 trim（慢积分，治左右轮不对称） */
+static int32_t    s_trim_adapt;     /* 自适应 trim，x100（100 = steer 1.0）*/
+static uint16_t   s_adapt_ticks;    /* 连续"直道"拍数                      */
+
+/* 圈末质量统计（裁决函数） */
+static uint32_t   s_sc_n;           /* 正常循迹拍数                        */
+static uint32_t   s_sc_se;          /* Σ|e_pred|                           */
+static uint32_t   s_sc_se2;         /* Σe_pred²                            */
+static uint32_t   s_sc_sat;         /* 转向被内轮余量钳住的拍数            */
+static uint32_t   s_sc_osc;         /* e 过零次数（|e|>2 才算）            */
+static int8_t     s_sc_sign;        /* 上一拍 e 的符号                     */
+
+/* 横线（十字 / 起跑线 / 终点线） */
+static uint32_t   s_band_tick;      /* 横线起始时刻，0 = 当前不在横线上    */
+static uint32_t   s_band_end_tick;  /* 最近一次横线结束的时刻，0 = 没见过  */
+static uint8_t    s_band_ignore;    /* 1 = 这条横线是起跑线，不算终点      */
+
+/* 转向 */
+static int        s_steer_prev;     /* 上一拍实际输出的转向量（斜率基准）  */
+static int        s_last_steer;     /* 最近一次正常循迹的转向量            */
+
+/* 扫角 */
+static int8_t     s_dir;            /* 当前转向方向：+1 右 / -1 左          */
+static uint8_t    s_tries;          /* 已试过的方向数                      */
+
+/* 圆环 */
+static uint8_t    s_ring_mode;      /* 1 = 正在绕环                        */
+static uint8_t    s_ring_edges;     /* 已转过的弯数                        */
+static uint8_t    s_ring_tried;     /* 进环方向已试错次数                  */
+static uint8_t    s_junc_ticks;     /* 分叉候选已持续的拍数                */
+static uint32_t   s_ring_odo;       /* 进环时的里程                        */
+static uint32_t   s_ring_mask_odo;  /* 出环后屏蔽分叉的截止里程            */
+
+/* ==================================================================
+ * 小工具
+ * ================================================================== */
+
+/* 巡线速度上限：把菜单值夹到 [LC_SPEED_MIN, LC_SPEED_CAP]。
+ * 这样即使 Flash 里存着 60、70，巡线也只用到上限，
  * 不会因为"上次调快了"导致这次过弯切角脱线。 */
-static int Line_BaseSpeed(void)
+static int Line_SpeedCap(void)
 {
     int v = (int)g_car_speed;
 
@@ -162,259 +193,363 @@ static int Line_BaseSpeed(void)
     return v;
 }
 
-/* 把"按毫秒写的距离判据"换算成当前速度下的毫秒数。
- * 例：LC_GAP_MS=900 是 base=40 时的值；速度降到 20 就自动变 1800ms。
- * 只用于真正衡量"走了多远"的地方（跨缺口、发车找线）。
- * 不要用在扫角上 —— 扫角看的是角度，角速度由固定轮速决定，与 base 无关。 */
-static uint32_t Line_ScaleMs(uint32_t ref_ms)
+static int Line_Abs(int v)
 {
-    uint32_t v = (uint32_t)Line_BaseSpeed();
-
-    if (v < 1) v = 1;
-    return ref_ms * LC_REF_SPEED / v;
+    return (v < 0) ? -v : v;
 }
 
-/* 判定这次全白是哪一种成因。只看进入全白那一刻的状态。 */
+/* 对称软饱和：|v| 超过 knee 之后，斜率逐渐变小，渐近逼近 max，永不硬折。
+ *   |v|=knee       -> 原值
+ *   |v|→非常大     -> 逼近 max
+ * 用途：D 项。硬钳位会让 D 在大偏差时变成常数，"阻尼突然消失"，
+ * 控制器在那个区间退化成纯 P —— 这是极限环的经典配方。
+ * 软饱和保证任何工作点上 D 都还在动，只是"越接近上限越温和"。 */
+static int Line_SoftSym(int v, int knee, int maxv)
+{
+    int s = (v < 0) ? -1 : 1;
+    int a = (v < 0) ? -v : v;
+    int room;
+
+    if (a > knee)
+    {
+        room = maxv - knee;
+        if (room > 0)
+        {
+            int over = a - knee;
+            a = knee + over * room / (over + room);
+        }
+        else
+        {
+            a = knee;              /* 配置错误时退化成硬钳，不至跑飞 */
+        }
+    }
+    return s * a;
+}
+
+static void Line_SetElem(uint8_t elem, uint32_t now)
+{
+    s_elem      = elem;
+    s_elem_tick = now;
+    s_elem_odo  = s_odo_c;
+}
+
+/* 直接下发左右轮（元素状态用，不经过差速与斜率限制） */
+static void Line_Drive(int left, int right, int *out_l, int *out_r)
+{
+    if (left  > MOTOR_SPEED_MAX) left  = MOTOR_SPEED_MAX;
+    if (right > MOTOR_SPEED_MAX) right = MOTOR_SPEED_MAX;
+    *out_l = left;
+    *out_r = right;
+}
+
+/* ==================================================================
+ * 第 2 层：α-β 位置估计
+ *   pred  = pos + vel
+ *   resid = e_raw - pred
+ *   pos  += ALPHA * resid
+ *   vel  += BETA  * resid
+ * 作用：把 0/±5/±10/±15/±20 五档台阶抹成连续量，并给出横向速度。
+ * ================================================================== */
+static void Est_Reset(int e)
+{
+    s_pos_x16  = (int32_t)e * 16;
+    s_vel_x16  = 0;
+    s_est_init = 1;
+}
+
+static void Est_Update(int e_raw, int *e_pred, int *vel)
+{
+    int32_t pred, resid, lead;
+
+    if (!s_est_init)
+    {
+        Est_Reset(e_raw);
+    }
+
+    pred  = s_pos_x16 + s_vel_x16;
+    resid = (int32_t)e_raw * 16 - pred;
+
+    s_pos_x16 = pred + resid * LC_AB_ALPHA_X10 / 10;
+    s_vel_x16 = s_vel_x16 + resid * LC_AB_BETA_X10 / 10;
+
+    /* 夹幅：估计器不许跑到视场外去 */
+    if (s_pos_x16 >  (int32_t)LC_E_CLAMP * 16) s_pos_x16 =  (int32_t)LC_E_CLAMP * 16;
+    if (s_pos_x16 < -(int32_t)LC_E_CLAMP * 16) s_pos_x16 = -(int32_t)LC_E_CLAMP * 16;
+    if (s_vel_x16 >  (int32_t)LC_VEL_CLAMP * 16) s_vel_x16 =  (int32_t)LC_VEL_CLAMP * 16;
+    if (s_vel_x16 < -(int32_t)LC_VEL_CLAMP * 16) s_vel_x16 = -(int32_t)LC_VEL_CLAMP * 16;
+
+    /* 提前量：用横向速度外推 LC_LEAD_TICKS 拍之后的位置 */
+    lead = s_pos_x16 + s_vel_x16 * LC_LEAD_TICKS;
+
+    if (lead >  (int32_t)LC_E_CLAMP * 16) lead =  (int32_t)LC_E_CLAMP * 16;
+    if (lead < -(int32_t)LC_E_CLAMP * 16) lead = -(int32_t)LC_E_CLAMP * 16;
+
+    *e_pred = (int)(lead / 16);
+    *vel    = (int)(s_vel_x16 / 16);
+}
+
+/* ==================================================================
+ * 第 4 层：转向量
+ *   P 用预测位置 e_pred（连续量 + 提前量）
+ *   D 直接用估计出来的横向速度，不再对台阶做差分
+ * D 走出软饱和，任何工作点上都不会"变成常数"。
+ * ================================================================== */
+static int Line_Steer(int e_pred, int *p_out, int *d_out)
+{
+    int ae = Line_Abs(e_pred);
+    int p  = ae * LC_KP / 10;
+    int d  = (int)(s_vel_x16 * LC_KD / 16);
+
+    if (ae > LC_KP_KNEE)
+    {
+        p += (ae - LC_KP_KNEE) * LC_KP_HI / 10;
+    }
+    if (e_pred < 0)
+    {
+        p = -p;
+    }
+
+    /* 软饱和代替硬钳位：大偏差时 D 依然随 vel 变化，只是增益变小 */
+    d = Line_SoftSym(d, LC_D_SOFT_KNEE, LC_D_OUT_MAX);
+
+    *p_out = p;
+    *d_out = d;
+
+    return p + d;
+}
+
+/* ==================================================================
+ * 自适应 trim：只在"连续直道"上慢积分，学左右轮的常值不对称。
+ * 门控（任一不满足就清零重数）：
+ *   - 正常循迹状态（不在十字/断路/扫角等元素里）
+ *   - 压线路数 <= 2（真的在一条线上，不是分叉/横线）
+ *   - |e_pred| <= LC_GAP_MAX_E（压在正中，不是弯道）
+ *   - 发车已超过 LC_TRIM_ADAPT_DELAY（避开起步瞬态）
+ * 每连续 LC_TRIM_ADAPT_TICKS 拍更新一次，增益 1。
+ * ================================================================== */
+static void Line_TrimAdapt(int e_pred, int cnt, uint32_t now)
+{
+#if LC_TRIM_ADAPT_ENABLE
+    if (s_elem != EL_NORMAL ||
+        cnt > 2 ||
+        Line_Abs(e_pred) > LC_GAP_MAX_E ||
+        (now - s_start_tick) < (uint32_t)LC_TRIM_ADAPT_DELAY)
+    {
+        s_adapt_ticks = 0;
+        return;
+    }
+
+    if (++s_adapt_ticks >= LC_TRIM_ADAPT_TICKS)
+    {
+        s_adapt_ticks = 0;
+
+        s_trim_adapt += (int32_t)e_pred * LC_TRIM_ADAPT_GAIN;
+
+        if (s_trim_adapt >  LC_TRIM_ADAPT_MAX) s_trim_adapt =  LC_TRIM_ADAPT_MAX;
+        if (s_trim_adapt < -LC_TRIM_ADAPT_MAX) s_trim_adapt = -LC_TRIM_ADAPT_MAX;
+    }
+#else
+    (void)e_pred; (void)cnt; (void)now;
+    s_trim_adapt = 0;
+#endif
+}
+
+/* ==================================================================
+ * 第 5 层：速度规划
+ *   偏差大 / 横移快 -> 降速；直道 -> 回到上限。
+ *   减速比加速快：进弯要立刻慢下来，出弯可以慢慢提上去。
+ * ================================================================== */
+static int Line_PlanSpeed(int e_pred, int vel)
+{
+    int target = s_v_cap;
+    int ae     = Line_Abs(e_pred);
+    int av     = Line_Abs(vel);
+
+    target -= ae * LC_V_E_GAIN / 10;
+    target -= av * LC_V_VEL_GAIN;
+
+    if (target < LC_SPEED_MIN) target = LC_SPEED_MIN;
+    if (target > s_v_cap)      target = s_v_cap;
+
+    if (s_v_out < target)
+    {
+        s_v_out += LC_V_ACCEL;
+        if (s_v_out > target) s_v_out = target;
+    }
+    else if (s_v_out > target)
+    {
+        s_v_out -= LC_V_DECEL;
+        if (s_v_out < target) s_v_out = target;
+    }
+
+    if (s_v_out < LC_SPEED_MIN) s_v_out = LC_SPEED_MIN;
+
+    return s_v_out;
+}
+
+/* ==================================================================
+ * 全白成因判定：只看进入全白那一刻的状态
+ * ================================================================== */
 static uint8_t Line_WhiteCause(uint32_t now)
 {
     if ((now - s_start_tick) < LC_START_SEARCH_MS)
+    {
         return WC_START;
+    }
 
-    /* 刚压过一条横线（5 路全黑）又变全白 -> 直角 / T 型。
-     * 十字不会走到这里：十字后面主线还在，压过去不会全白。 */
-    if (s_saw_black != 0 && (now - s_saw_black) < LC_CORNER_SEEN_MS)
+    /* 刚压过一条横线又全白 = 直角。
+     * 要求压线时 |e| 小：正对拐角才会这样；
+     * 斜着压过去的折角 |e| 已经在 15 上下，交给 WC_EDGE。 */
+    if (s_band_end_tick != 0 &&
+        (now - s_band_end_tick) <= LC_CORNER_SEEN_MS &&
+        Line_Abs(s_last_e) <= LC_CORNER_MAX_E)
+    {
         return WC_CORNER;
+    }
 
-    /* 全白前最后压黑 3 路以上 -> 车是压着拐角的 L 形过去的。
-     * 这一条专治"车正对着直角"：那种情况下最后压黑 3~4 路但 |e| 接近 0，
-     * 只靠偏差会把它误判成断路，然后直冲 900ms 冲出赛道。 */
-    if (s_last_cnt >= LC_CORNER_MIN_CNT)
-        return WC_CORNER;
-
-    /* 全白前最后偏差已经贴到视场边缘 -> 线是被拐走的，不是断的 */
-    if (s_last_abs_e >= LC_LIMIT_EDGE)
+    /* 线从视场边缘溜走 = 折角 */
+    if (Line_Abs(s_last_e) >= LC_EDGE_ENTER_E)
+    {
         return WC_EDGE;
+    }
 
-    return WC_GAP;
+    /* 直线进入缺口 = 断路。
+     * 必须"进入全白前已经连续直线了 LC_GAP_STRAIGHT_TICKS 拍"，
+     * 否则弯道入口会被误判成断路，车直行 220mm 冲出赛道。 */
+    if (Line_Abs(s_last_e) <= LC_GAP_MAX_E &&
+        s_straight_ticks >= LC_GAP_STRAIGHT_TICKS)
+    {
+        return WC_GAP;
+    }
+
+    return WC_SCAN;
 }
 
-/* ================= 环岛状态机 =================
- * 返回 1 = 已经接管左右轮输出；返回 0 = 交回给后面的循迹逻辑。
- * 调用点在 cnt/sum 统计之后、黑带判断之前 —— 它要同时看到 cnt==0 和 cnt>0。
- *
- * 为什么接点判据是"3~4 路压黑之后回落到 1~2 路"而不是"e 到 20"：
- *   接点是主线和两条支线的交汇，平均下来 e 只有 ±10 左右，
- *   而"回落"这个动作能把接点和直角分开 —— 直角后面一定全白，接点后面还有主线。
- * 为什么不判进环方向：两条支线关于主线对称，传感器没有左右信息，
- *   所以方向只能先试一个（LC_RING_DIR_FIRST），转完再看有没有压到线。
- */
-static int Line_RingStep(uint32_t now, int cnt, int *left, int *right)
+/* ==================================================================
+ * 圆环分叉检测
+ *   两条线在分叉点夹角很小，阵列会同时压到 3~4 路且偏差接近 0。
+ *   十字是 5 路全黑，被 LC_RING_JUNC_MAX_CNT 挡在外面。
+ * ================================================================== */
+static uint8_t Line_RingJunction(int cnt, int e_raw)
 {
-    int b = Line_BaseSpeed();
-
-    /* ---------- 保险 1：进环总超时，无条件退出 ---------- */
-    if (s_ring_mode && (now - s_ring_enter_tick) >= LC_RING_TIMEOUT_MS)
+    if (cnt >= LC_RING_JUNC_MIN_CNT &&
+        cnt <= LC_RING_JUNC_MAX_CNT &&
+        Line_Abs(e_raw) <= LC_RING_JUNC_MAX_E)
     {
-        s_ring_mode      = 0;
-        s_ring_exit_tick = now;
-#if LC_RING_LOG
-        printf("RING TIMEOUT edges=%d\r\n", s_ring_edges);
-#endif
-    }
-
-    /* ---------- 出环屏蔽窗口：强制直行，离开接点区 ---------- */
-    if (s_ring_exit_tick != 0)
-    {
-        if ((now - s_ring_exit_tick) < LC_RING_EXIT_MASK_MS)
+        if (++s_junc_ticks >= LC_RING_JUNC_TICKS)
         {
-            *left  = b;
-            *right = b;
+            s_junc_ticks = 0;
             return 1;
-        }
-        s_ring_exit_tick = 0;
-    }
-
-    /* ---------- 进环强制转向：主线 -> 环支线约 60° ---------- */
-    if (s_ring_turn)
-    {
-        if ((now - s_ring_turn_tick) < LC_RING_TURN_MS)
-        {
-            if (s_ring_dir > 0) { *left = LC_RING_TURN_OUTER; *right = LC_RING_TURN_INNER; }
-            else                { *left = LC_RING_TURN_INNER; *right = LC_RING_TURN_OUTER; }
-            return 1;
-        }
-        s_ring_turn = 0;
-    }
-
-    /* ---------- 数边：全白结束后重新压到线 = 转过一个顶点 ---------- */
-    if (cnt == 0)
-    {
-        s_was_white = 1;
-    }
-    else if (s_ring_mode && s_was_white)
-    {
-        s_was_white = 0;
-        if (s_ring_edges < 250) s_ring_edges++;
-    }
-
-    /* ---------- 接点候选：连续压到 3~4 路（5 路全黑是十字，不参与）---------- */
-    if (cnt >= LC_RING_JUNC_CNT && cnt < LC_BLACK_BAND_MIN)
-    {
-        if (s_junc_cnt < 255) s_junc_cnt++;
-        return 0;
-    }
-
-    /* ---------- 接点确认：刚才压到 3~4 路，现在回落到主线（没有全白）----------
-     * 必须排除 cnt >= LC_BLACK_BAND_MIN：车压向十字时读数会 3 -> 4 -> 5 递进，
-     * 不排除的话十字会被当成接点，白白进一次环。 */
-    if (s_junc_cnt >= LC_RING_JUNC_TICKS &&
-        cnt > 0 && cnt < LC_BLACK_BAND_MIN)
-    {
-        s_junc_cnt = 0;
-
-        if (!s_ring_mode)
-        {
-#if LC_RING_ENTER_ENABLE
-            /* 进环：方向先按默认值试，转完看有没有压到线再决定要不要反向 */
-            s_ring_mode       = 1;
-            s_ring_edges      = 0;
-            s_ring_enter_tick = now;
-            s_ring_dir        = LC_RING_DIR_FIRST;
-            s_ring_turn       = 1;
-            s_ring_turn_tick  = now;
-            s_was_white       = 0;
-#if LC_RING_LOG
-            printf("RING ENTER dir=%d\r\n", s_ring_dir);
-#endif
-#endif
-        }
-        else if (s_ring_edges >= LC_RING_MIN_EDGES)
-        {
-            /* 绕回来又碰到接点，而且已经过了足够多的角 -> 出环 */
-            s_ring_mode      = 0;
-            s_ring_exit_tick = now;
-#if LC_RING_LOG
-            printf("RING EXIT edges=%d\r\n", s_ring_edges);
-#endif
         }
     }
     else
     {
-        s_junc_cnt = 0;
+        s_junc_ticks = 0;
     }
 
     return 0;
 }
 
-/* SysTick 每 1ms 调一次，10 分频出 10ms 节拍 */
-void Line_TickIsr(void)
-{
-    static uint8_t div = 0;
+/* ==================================================================
+ * 10ms 分频：SysTick 1ms 调一次，返回 1 表示本拍该跑控制
+ * ================================================================== */
+static uint8_t s_tick_div = 0;
 
-    if (++div >= LINE_TICK_DIV)
+uint8_t Line_TickIsr(void)
+{
+    if (++s_tick_div >= LINE_TICK_DIV)
     {
-        div = 0;
-        g_line_tick = 1;
+        s_tick_div = 0;
+        return 1;
     }
-}
-
-void Line_ControlReset(uint32_t now)
-{
-    s_state      = LC_NORMAL;
-    s_state_tick = now;
-    s_start_tick = now;
-    s_black_tick = 0;
-    s_saw_black  = 0;
-    s_err        = 0;
-    s_last_err   = 0;
-    s_dir        = 1;
-    s_white_cnt  = 0;
-    s_white_tick = 0;
-    s_white_cause = WC_START;
-    s_last_cnt   = 0;
-    s_last_steer = 0;
-    s_prev_e     = 0;
-    s_de         = 0;
-    s_int_x10    = 0;
-    s_last_call  = now;
-    s_black_ignore = 0;
-    s_lost_round   = 0;
-    s_limit        = 0;
-    s_limit_tick   = 0;
-    s_limit_sign   = 0;
-    s_last_abs_e   = 0;
-    s_limit_cnt    = 0;
-    /* 环岛：全部清零。带上一轮的残值会让"按 4 停车再按 1 发车"直接冲下赛道 */
-    s_ring_mode       = 0;
-    s_ring_edges      = 0;
-    s_ring_enter_tick = 0;
-    s_ring_exit_tick  = 0;
-    s_ring_dir        = 0;
-    s_ring_turn       = 0;
-    s_ring_turn_tick  = 0;
-    s_junc_cnt        = 0;
-    s_was_white       = 0;
-
-    g_line_tick    = 0;
-
-#if LC_RING_LOG
-    s_probe_active = 0;
-    s_probe_frames = 0;
-    s_probe_peak   = 0;
-    s_probe_e      = 0;
-#endif
-}
-
-LC_State_t Line_ControlState(void)
-{
-    return s_state;
-}
-
-int Line_ControlErr(void)
-{
-    return s_err;
-}
-
-uint32_t Line_ControlBlackMs(uint32_t now)
-{
-    if (s_black_tick == 0) return 0;
-    return now - s_black_tick;
+    return 0;
 }
 
 /* ==================================================================
- * 每个 10ms 调用一次，输入 5 位传感器状态，输出左右轮速度
+ * 复位：发车前调用，清掉上一圈的所有状态
+ * ================================================================== */
+void Line_ControlReset(uint32_t now)
+{
+    s_state         = LC_NORMAL;
+    s_elem          = EL_NORMAL;
+    s_elem_tick     = now;
+    s_elem_odo      = 0;
+    s_start_tick    = now;
+    s_odo_c         = 0;
+    s_v_cap         = Line_SpeedCap();
+    s_v_out         = s_v_cap;
+
+    s_pos_x16       = 0;
+    s_vel_x16       = 0;
+    s_est_init      = 0;
+
+    s_e_raw         = 0;
+    s_last_e        = 0;
+    s_last_cnt      = 0;
+    s_white_tick    = 0;
+    s_white_odo     = 0;
+    s_white_cause   = WC_SCAN;
+    s_straight_ticks = 0;
+    s_str_sum       = 0;
+    s_str_cnt       = 0;
+
+    s_trim_adapt    = 0;
+    s_adapt_ticks   = 0;
+    s_sc_n          = 0;
+    s_sc_se         = 0;
+    s_sc_se2        = 0;
+    s_sc_sat        = 0;
+    s_sc_osc        = 0;
+    s_sc_sign       = 0;
+
+    s_band_tick     = 0;
+    s_band_end_tick = 0;
+    s_band_ignore   = 0;
+
+    s_steer_prev    = 0;
+    s_last_steer    = 0;
+
+    s_dir           = (int8_t)LC_RING_DIR_FIRST;
+    s_tries         = 0;
+
+    s_ring_mode     = 0;
+    s_ring_edges    = 0;
+    s_ring_tried    = 0;
+    s_junc_ticks    = 0;
+    s_ring_odo      = 0;
+    s_ring_mask_odo = 0;
+
+    g_line_snap_e     = 0;
+    g_line_snap_steer = 0;
+    g_line_snap_cnt   = 0;
+    g_line_snap_state = 0;
+    g_line_black_evt  = 0;
+    g_line_black_ms   = 0;
+    g_line_snap_v     = (int16_t)s_v_out;
+    g_line_snap_vel   = 0;
+    g_line_snap_odo   = 0;
+    g_line_snap_elem  = 0;
+}
+
+/* ==================================================================
+ * 主控制步：10ms 一次
  * ================================================================== */
 LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
 {
     /* 左 -> 右 的权重：最左 -2，中间 0，最右 +2 */
     static const int8_t w[LINE_SENSOR_NUM] = { -2, -1, 0, 1, 2 };
 
-    int      i, cnt, sum, e, steer, p, d, dtc, carry, lim;
-    uint32_t dt;
+    int      i, cnt, sum, e_raw, e_pred, vel, steer, p, d, v, lim, slew;
 
     *left  = 0;
     *right = 0;
 
-    /* ---------- 本周期真实间隔（ms）----------
-     * 主循环会被 OLED 刷新、串口 printf 拖慢，名义 10ms 实际可能在 10~30ms 之间跳。
-     * 微分项必须按真实 dt 归一化，否则一帧延后就会算出 2~3 倍的转向尖峰。
-     */
-    dtc = (int)(now - s_last_call);
-    s_last_call = now;
-    if (dtc <= 0)  dtc = 10;      /* 同一毫秒内重复调用：按标称周期算 */
-    if (dtc > 100) dtc = 100;     /* 长时间未调用：限幅，别让 D 失真  */
+#if LC_TRACE_ENABLE
+    g_line_snap_p = 0;
+    g_line_snap_d = 0;
+#endif
 
-    /* ---------- 兜底 1：跑够 LC_FINISH_FORCE_MS 还没停，强制判终点 ----------
-     * 这一条是"绝不允许无限绕圈"的最后保证：即使终点横线一次都没检测到，
-     * 到这个时刻也会停车并显示成绩，不会一直跑到电池耗尽。
-     */
-    if ((now - s_start_tick) >= LC_FINISH_FORCE_MS)
-    {
-        s_state = LC_FINISH;
-        return s_state;
-    }
-
-    /* ---------- 先统计：压黑几路、加权和是多少 ---------- */
+    /* ---------- 第 1 层：采样统计 ---------- */
     sum = 0;
     cnt = 0;
     for (i = 0; i < LINE_SENSOR_NUM; i++)
@@ -425,349 +560,475 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
             cnt++;
         }
     }
+    e_raw = (cnt > 0) ? (sum * 10) / cnt : 0;
+    s_e_raw = e_raw;
+    g_line_snap_cnt = (uint8_t)cnt;
 
-    /* 只要压到线，就清掉丢线消抖计数和全白计时 */
-    if (cnt > 0)
+    /* ---------- 虚拟里程计：按上一拍实际下发的速度累加 ---------- */
+    if (s_v_out > 0)
     {
-        s_white_cnt  = 0;
-        s_white_tick = 0;
-        s_last_cnt   = (uint8_t)cnt;   /* 记住最后一次有线的路数，供成因判定 */
+        s_odo_c += (uint32_t)s_v_out * LC_ODO_PER_SPEED / 10;
     }
-#if LC_RING_LOG
-    {
-        int ee = (cnt > 0) ? (sum * 10) / cnt : 0;
+    g_line_snap_odo = s_odo_c;
 
-        if (cnt>=3)
-        {
-            if (!s_probe_active)
-            {
-                s_probe_active = 1;
-                s_probe_frames = 0;
-                s_probe_peak = 0;
-                s_probe_e = 0;
-            }
-            if (s_probe_frames < 255) s_probe_frames++;
-            if (cnt > s_probe_peak)   s_probe_peak = (int8_t)cnt;
-            if (ee > s_probe_e)       s_probe_e = ee;
-            if (-ee > s_probe_e)      s_probe_e = -ee;
-        }
-        else if (s_probe_active)
-        {
-            s_probe_active = 0;
-            printf("JUNC f=%d peak=%d e=%d end=%s\r\n",
-            s_probe_frames, s_probe_peak, s_probe_e,
-            (cnt ==0) ? "WHITE" : "LINE");
-        }
-    }
-#endif
-#if LC_RING_ENABLE
-    /* 环岛状态机放在黑带判断之前：它需要同时看到 cnt==0（数边）和 cnt>0（接点）。
-     * 返回 1 表示它已经接管左右轮（进环转向 / 出环屏蔽），直接返回。 */
-    if (Line_RingStep(now, cnt, left, right))
+    /* ---------- 兜底：跑够时间一定停，绝不允许无限绕圈 ---------- */
+    if ((now - s_start_tick) >= LC_FINISH_FORCE_MS)
     {
-        s_state = LC_NORMAL;
+        s_state = LC_FINISH;
         return s_state;
     }
-#endif
-    /* ================= 1. 黑带：十字 / 起跑线 / 终点线 =================
-     * 判据从"全白"改到"黑带持续时间"：
-     *   十字      = 两条线交叉，压过去只有 100ms 左右的全黑 -> 直行通过
-     *   起跑/终点 = 横跨主线的宽横线（图上长 114mm），压过去要 600ms 以上
-     * 所以：黑带持续 >= LC_CROSS_MIN_MS 才可能是终点线，
-     *       再叠加"发车 3s 内不算（那是起跑线）"和"跑够 15s"两道门限。
-     */
-    if (cnt >= LC_BLACK_BAND_MIN)
+
+    /* ---------- 横线结束（下降沿）---------- */
+    if (s_band_tick != 0 && cnt < LC_BAND_MIN_CNT)
     {
-        s_saw_black = now;      /* 记下"最近一次看到全黑"的时刻，供全白成因判定 */
-
-        if (s_black_tick == 0)                    /* 黑带上升沿 */
-        {
-            s_black_tick   = now;
-            s_black_ignore = ((now - s_start_tick) < LC_START_IGNORE_MS) ? 1U : 0U;
-        }
-
-        if (!s_black_ignore &&
-            (now - s_black_tick) >= LC_CROSS_MIN_MS &&
-            (now - s_start_tick) >= LC_FINISH_MIN_MS)
-        {
-            s_state = LC_FINISH;                  /* 宽横线 + 跑够时间 = 终点 */
-            return s_state;
-        }
-
-        /* 其余一律当十字：直行通过，等传感器自己退出，不定时 */
-        s_state   = LC_NORMAL;
-        s_de      = 0;                /* 清微分状态，出十字时不要甩一下 */
-        s_prev_e  = 0;
-        s_int_x10 = 0;                /* 清积分：横线不是弯道，别把直行偏差记成弯道补偿 */
-        *left     = Line_BaseSpeed();
-        *right    = Line_BaseSpeed();
-        return s_state;
+        g_line_black_evt = 1;
+        g_line_black_ms  = now - s_band_tick;
+        s_band_end_tick  = now;
+        s_band_tick      = 0;
     }
-    s_black_tick = 0;
 
-    /* ================= 2. 全白：先判成因，再分发 =================
-     * 同样是 5 路全白，三种成因的正确动作完全相反：
-     *   折角（线从边缘溜走）  -> 内轮停 + 外轮快，前进式急转追过去
-     *   直角（刚撞过一条横线）-> 先直行越过线宽，再原地长扫
-     *   断路（直线进入缺口）  -> 保持方向直行跨过去
-     * 以前三条共用一个时间窗，所以只能顾一头，折角永远过不去。
-     */
+    /* ---------- 压到线 / 全白 的历史维护 ---------- */
     if (cnt == 0)
     {
-        /* 看不到线：微分状态归零，重新压回线时不要甩一下方向 */
-        s_de      = 0;
-        s_prev_e  = 0;
-        s_int_x10 = 0;               /* 全白期间无方位信息，积分清零防误累积 */
-
         if (s_white_tick == 0)
         {
             s_white_tick  = now;
-            s_white_cause = Line_WhiteCause(now);   /* 只判一次，之后不再改判 */
-        }
-        dt = now - s_white_tick;
-
-        /* 发车窗口过了但成因还停在 START：补判一次，
-         * 否则发车那一秒判下的 START 会让车一直直行下去。 */
-        if (s_white_cause == WC_START &&
-            (now - s_start_tick) >= LC_START_SEARCH_MS)
+            s_white_odo   = s_odo_c;
             s_white_cause = Line_WhiteCause(now);
-
-        switch (s_white_cause)
-        {
-        case WC_START:
-            /* 还没压上起跑线：直行找线，不要乱转 */
-            s_white_cnt = 0;
-            s_state     = LC_NORMAL;
-            *left       = Line_BaseSpeed();
-            *right      = Line_BaseSpeed();
-            return s_state;
-
-        case WC_CORNER:
-            /* 直角 / T 型：先直行 LC_CORNER_DELAY_MS 越过线宽，
-             * 然后落到下面的扫角 —— 直角必须靠原地转才能找到新方向的边。 */
-            if (dt < Line_ScaleMs(LC_CORNER_DELAY_MS))
-            {
-                s_white_cnt = 0;
-                s_state     = LC_NORMAL;
-                *left       = Line_BaseSpeed();
-                *right      = Line_BaseSpeed();
-                return s_state;
-            }
-            break;
-
-        case WC_EDGE:
-            /* 折角：线是被"拽"走的，往前切一个小半径圆弧就能追上。
-             * 内轮停转而不是反转 —— 保留前进分量，姿态可控，不原地打转。 */
-            if (dt < LC_EDGE_TURN_MS)
-            {
-                s_white_cnt = 0;
-                s_state     = LC_NORMAL;
-                if (s_last_err >= 0) { *left = LC_EDGE_OUTER; *right = LC_EDGE_INNER; }
-                else                 { *left = LC_EDGE_INNER; *right = LC_EDGE_OUTER; }
-                return s_state;
-            }
-            break;
-
-        case WC_GAP:
-        default:
-            /* 断路：直线进入的，保持方向跨过去。
-             * 时间按速度缩放 —— 这里衡量的是距离，不是时间。 */
-            if (dt < Line_ScaleMs(LC_GAP_MS))
-            {
-                s_white_cnt = 0;
-                s_state     = LC_NORMAL;
-                carry = s_last_steer / 2;
-                if (carry >  LC_GAP_STEER_MAX) carry =  LC_GAP_STEER_MAX;
-                if (carry < -LC_GAP_STEER_MAX) carry = -LC_GAP_STEER_MAX;
-                *left  = Line_BaseSpeed() + carry;
-                *right = Line_BaseSpeed() - carry;
-                return s_state;
-            }
-            break;
         }
+    }
+    else
+    {
+        s_white_tick = 0;
+        s_last_e     = e_raw;
+        s_last_cnt   = (uint8_t)cnt;
 
-        /* ---------- 统一落到"扫角"：单向长扫 -> 反向长扫 ---------- */
-        if (s_white_cnt < 255) s_white_cnt++;
-        if (s_white_cnt < LC_LOST_DEBOUNCE)
+        /* 连续直线计数：只有一直压在正中才算"直线进来的" */
+        if (Line_Abs(e_raw) <= LC_GAP_MAX_E)
         {
-            /* 消抖：可能只是瞬时漏检，保持原偏转继续走。
-             * 这里和上面各分支共用同一个 carry 限幅，避免越过判据那一刻
-             * 转向量从 ±8 突然跳到 ±32（原来就是一次 4 倍突变）。 */
-            s_state = LC_NORMAL;
-            carry   = s_last_steer / 2;
-            if (carry >  LC_GAP_STEER_MAX) carry =  LC_GAP_STEER_MAX;
-            if (carry < -LC_GAP_STEER_MAX) carry = -LC_GAP_STEER_MAX;
-            *left  = Line_BaseSpeed() + carry;
-            *right = Line_BaseSpeed() - carry;
-            return s_state;
-        }
-
-        /* 确认丢线：记住线最后出现在车的哪一侧，作为第一扫描方向 */
-        if (s_state != LC_LOST)
-        {
-            s_state      = LC_LOST;
-            s_state_tick = now;
-            s_dir        = (s_last_err >= 0) ? 1 : -1;
-        }
-
-        dt = now - s_state_tick;
-
-        if (dt >= (LC_SCAN_MS * 2))
-        {
-            s_state = LC_GIVEUP;       /* 两段共约 560° 都没扫到，才放弃 */
-            return s_state;
-        }
-
-        /* 第一段朝 s_dir 扫，第二段反向。每段约 280°，
-         * 无论拐角朝哪个方向都必然扫到 —— 这是直角唯一能过的原因。 */
-        if (dt < LC_SCAN_MS)
-        {
-            if (s_dir > 0) { *left = LC_SCAN_OUTER; *right = LC_SCAN_INNER; }
-            else           { *left = LC_SCAN_INNER; *right = LC_SCAN_OUTER; }
+            if (s_straight_ticks < 1000U) s_straight_ticks++;
         }
         else
         {
-            if (s_dir > 0) { *left = LC_SCAN_INNER; *right = LC_SCAN_OUTER; }
-            else           { *left = LC_SCAN_OUTER; *right = LC_SCAN_INNER; }
+            s_straight_ticks = 0;
         }
-        s_state = LC_LOST;
+    }
+
+    /* ================= 横线：十字 / 起跑线 / 终点线 ================= */
+    if (cnt >= LC_BAND_MIN_CNT)
+    {
+        if (s_band_tick == 0)
+        {
+            s_band_tick   = now;
+            s_band_ignore = ((now - s_start_tick) < LC_START_IGNORE_MS) ? 1U : 0U;
+        }
+
+        if (!s_band_ignore &&
+            (now - s_band_tick) >= LC_BAND_MIN_MS &&
+            s_odo_c >= LC_FINISH_MIN_ODO)
+        {
+            s_state = LC_FINISH;          /* 横线 + 跑够里程 = 终点 */
+            return s_state;
+        }
+
+        /* 其余一律当十字：保持上一拍的方向直行通过，不改估计器 */
+        Line_SetElem(EL_CROSS, now);
+        s_state    = LC_NORMAL;
+        s_est_init = 0;                   /* 出横线时估计器重新起步 */
+        Line_Drive(s_v_out + s_last_steer, s_v_out - s_last_steer, left, right);
+        g_line_snap_steer = (int16_t)s_last_steer;
+        g_line_snap_state = (uint8_t)s_state;
+        g_line_snap_elem  = (uint8_t)s_elem;
         return s_state;
     }
 
-    /* ================= 3. 正常压线：折向 / PID ================= */
-    s_state      = LC_NORMAL;
-    s_state_tick = now;
-    s_white_cnt  = 0;
-    s_lost_round = 0;            /* 重新压到线：丢线轮次清零 */
-
-    /* 偏差 x10：-20(最左) ~ 0(居中) ~ +20(最右) */
-    e          = (sum * 10) / cnt;
-    s_err      = e;
-    s_last_err = e;
-
+    /* ================= 压到线：正常循迹 / 圆环 ================= */
+    if (cnt > 0)
     {
-        int ae = (e < 0) ? -e : e;
-        s_last_abs_e = ae;
-
-#if LC_LIMIT_ENABLE
-        /* ---------- 极限转向：直角 / 折线 / 六边形尖角 ----------
-         * 进入：|e| 达到 20，说明线已经贴到视场最边缘，PID 那点差速
-         *       最多画出 ~56mm 的圆弧，已经跟不上，再修就会切到线外。
-         * 退出：|e| 回到 10 以内（滞后，避免 15/20 之间来回跳变成抖动）。
-         *
-         * 为什么不会在普通弯道误触发：仿真里 R150 的急弯稳态偏差只有 5mm，
-         * R90 也只有 15mm 以内，|e| 到不了 20。
-         */
-        if (s_limit)
+#if LC_RING_ENABLE
+        /* ---- 圆环分叉检测 ---- */
+        if (s_odo_c >= s_ring_mask_odo && Line_RingJunction(cnt, e_raw))
         {
-            /* 退出：偏差回到 10 以内；符号翻了（转过头了）；或者兜底超时。
-             * 符号必须判 —— 转过头时 |e| 仍然是 20，只看绝对值会一直朝
-             * 原方向转下去，直接甩出地图。超时是最后一道保险。
-             * 还必须过 LC_LIMIT_MIN_MS 最小保持时间：刚进入时车还没转过去，
-             * |e| 一定还是 20，不设下限就会"进去立刻退出"，变成抖动源。
-             */
-            if ((now - s_limit_tick) >= LC_LIMIT_MIN_MS &&
-                (ae <= LC_LIMIT_EXIT ||
-                 ((e > 0) != (s_limit_sign > 0)) ||
-                 (now - s_limit_tick) >= LC_LIMIT_HOLD_MS))
-                s_limit = 0;
-        }
-        else if (ae >= LC_LIMIT_ENTER && cnt == 1)
-        {
-            /* 必须连续 LC_LIMIT_DEBOUNCE 个节拍都满足才进入。
-             * 单帧满足就进 = 把传感器的一次单点跳变当成"遇到尖角"。 */
-            if (++s_limit_cnt >= LC_LIMIT_DEBOUNCE)
+            if (!s_ring_mode && LC_RING_ENTER_ENABLE)
             {
-                s_limit      = 1;
-                s_limit_tick = now;
-                s_limit_sign = e;
-                s_limit_cnt  = 0;
+                /* 进环：朝预设方向强制转向 */
+                s_ring_mode  = 1;
+                s_ring_edges = 0;
+                s_ring_tried = 0;
+                s_ring_odo   = s_odo_c;
+                s_dir        = (int8_t)LC_RING_DIR_FIRST;
+                Line_SetElem(EL_RING_TURN, now);
+            }
+            else if (s_ring_mode && s_ring_edges >= LC_RING_MIN_EDGES)
+            {
+                /* 出环：再遇分叉，直行离开并屏蔽后续分叉 */
+                s_ring_mode     = 0;
+                s_ring_mask_odo = s_odo_c + (uint32_t)LC_RING_EXIT_MASK_MM * 100U;
+                Line_SetElem(EL_RING_EXIT, now);
             }
         }
-        else
-        {
-            s_limit_cnt = 0;      /* 条件一断就重新计数，不接受断续累加 */
-        }
 
-        if (s_limit)
+        /* 进环总超时：无条件出环，宁可少走一段也不许死循环 */
+        if (s_ring_mode && (s_odo_c - s_ring_odo) >= (uint32_t)LC_RING_TIMEOUT_MM * 100U)
         {
-            s_state   = LC_NORMAL;
-            s_de      = 0;                 /* 极限转向期间不走 PID，清掉记忆 */
-            s_prev_e  = e;
-            s_int_x10 = 0;
-            if (e > 0) { *left = LC_LIMIT_OUTER; *right = LC_LIMIT_INNER; }  /* 线在右 -> 向右折 */
-            else       { *left = LC_LIMIT_INNER; *right = LC_LIMIT_OUTER; }  /* 线在左 -> 向左折 */
-            return s_state;
+            s_ring_mode     = 0;
+            s_ring_mask_odo = s_odo_c + (uint32_t)LC_RING_EXIT_MASK_MM * 100U;
+            Line_SetElem(EL_RING_EXIT, now);
         }
 #endif
+
+        /* ---- 元素状态退出：重新压到线就回到循迹 ---- */
+        if (s_elem == EL_RING_TURN)
+        {
+            Line_SetElem(EL_RING_TRACK, now);   /* 强制转向后压到线 = 方向对了 */
+        }
+        else if (s_elem != EL_NORMAL && s_elem != EL_RING_TRACK && s_elem != EL_RING_EXIT)
+        {
+            Line_SetElem(EL_NORMAL, now);
+            s_tries = 0;
+        }
+
+        /* ---- 第 2 层：位置估计 ---- */
+        Est_Update(e_raw, &e_pred, &vel);
+
+        /* ---- 第 4 层：转向 ---- */
+        steer = Line_Steer(e_pred, &p, &d);
+
+        /* 自适应 trim：只在直道上慢积分，学左右轮的常值不对称 */
+        Line_TrimAdapt(e_pred, cnt, now);
+
+        /* 常驻差速偏置 = 手工初值(LC_TRIM_X10) + 自适应微调(trim_adapt)
+         * 单位统一到 x100 再除，避免整数截断把小的自适应量吃掉。
+         * 放在斜率限制之前，这样它不会干扰 slew 的动态。 */
+        steer += (int)(((int32_t)LC_TRIM_X10 * 10 + s_trim_adapt) / 100);
+
+        /* 斜率限制分两档：大偏差时允许转向更快建立。
+         * 单一的低 slew 在入弯瞬间会"转向跟不上"，车沿切线切进内角；
+         * 但直道上又不能让 slew 太大，否则每个量化台阶都被放大成一下猛打。 */
+        slew = (Line_Abs(e_pred) > LC_SLEW_KNEE) ? LC_STEER_SLEW_HI : LC_STEER_SLEW;
+
+        if (steer > s_steer_prev + slew) steer = s_steer_prev + slew;
+        if (steer < s_steer_prev - slew) steer = s_steer_prev - slew;
+        if (steer >  LC_STEER_MAX) steer =  LC_STEER_MAX;
+        if (steer < -LC_STEER_MAX) steer = -LC_STEER_MAX;
+
+        /* ---- 第 5 层：速度 ---- */
+        v = Line_PlanSpeed(e_pred, vel);
+
+        /* 内轮余量钳位：保证内轮不落进电机死区 */
+        lim = v - LC_WHEEL_MIN;
+        if (lim < 0) lim = 0;
+        if (lim > 0 && Line_Abs(steer) >= lim) s_sc_sat++;   /* 转向打到底的拍数 */
+        if (steer >  lim) steer =  lim;
+        if (steer < -lim) steer = -lim;
+
+        s_steer_prev = steer;
+        s_last_steer = steer;
+
+        /* ---- 圈末质量统计（裁决函数用，只统计正常循迹拍）---- */
+        s_sc_n++;
+        s_sc_se  += (uint32_t)Line_Abs(e_pred);
+        s_sc_se2 += (uint32_t)(e_pred * e_pred);
+        {
+            int8_t sg = (e_pred >  2) ?  1 : ((e_pred < -2) ? -1 : 0);
+            if (sg != 0)
+            {
+                if (s_sc_sign != 0 && sg != s_sc_sign) s_sc_osc++;
+                s_sc_sign = sg;
+            }
+        }
+
+        /* 直道统计：只统计"压在正中"的正常循迹拍，供标定 LC_TRIM_X10。
+         * 统计的是最终下发的 steer（含 trim），所以正确标定后均值应接近 0。 */
+        if (s_elem == EL_NORMAL && Line_Abs(e_pred) <= LC_GAP_MAX_E)
+        {
+            s_str_sum += steer;
+            if (s_str_cnt < 100000U) s_str_cnt++;
+        }
+
+        *left  = v + steer;
+        *right = v - steer;
+        if (*left  > MOTOR_SPEED_MAX) *left  = MOTOR_SPEED_MAX;
+        if (*right > MOTOR_SPEED_MAX) *right = MOTOR_SPEED_MAX;
+        if (*left  < 0) *left  = 0;
+        if (*right < 0) *right = 0;
+
+        s_state = LC_NORMAL;
+
+        g_line_snap_e     = (int16_t)e_pred;
+        g_line_snap_steer = (int16_t)steer;
+        g_line_snap_v     = (int16_t)v;
+        g_line_snap_vel   = (int16_t)vel;
+#if LC_TRACE_ENABLE
+        g_line_snap_p = (int8_t)p;
+        g_line_snap_d = (int8_t)d;
+#endif
+        g_line_snap_state = (uint8_t)s_state;
+        g_line_snap_elem  = (uint8_t)s_elem;
+
+        return s_state;
     }
 
-    /* ---------- P：死区内不修正，防止车在直道上来回抖 ---------- */
-    if (e > LC_ERR_DEADBAND)
-        p = (e - LC_ERR_DEADBAND) * LC_KP / 10;
-    else if (e < -LC_ERR_DEADBAND)
-        p = (e + LC_ERR_DEADBAND) * LC_KP / 10;
-    else
-        p = 0;
-
-    /* ---------- D：偏差变化率，按真实 dt 归一化到 10ms 基准 ----------
-     * 车偏得越来越快时提前多打方向，回正时反过来拉一把，抵消车头惯性。
-     * 先按 10ms 归一化（dtc 已经是真实毫秒），再做 3:1 低通压掉
-     * 5 路传感器离散跳变的毛刺，最后限幅，防止单帧尖峰把车甩出去。
-     */
-    d = (e - s_prev_e) * 10 / dtc;      /* 每 10ms 的偏差变化量 */
-    s_de     = (s_de * 3 + d) / 4;      /* 3:1 低通 */
-    s_prev_e = e;
-    if (s_de >  LC_D_LIMIT) s_de =  LC_D_LIMIT;
-    if (s_de < -LC_D_LIMIT) s_de = -LC_D_LIMIT;
-    d = s_de * LC_KD / 10;
-
-    /* ---------- I：积分分离 + 抗饱和 ----------
-     * 定半径弯道上，纯 P 必须靠"一直偏一点"才能维持转向，车会稳定贴在外沿。
-     * 积分项把这个恒定偏差慢慢补掉，车才能真的压着线走。
-     *   1) 死区内不积分（那是传感器量化噪声，累起来会让车自己漂）
-     *   2) |偏差| 太大时先不积分（等 P 把车拉回来，避免积分饱和）
-     *   3) 累加器限幅在 ±LC_INT_MAX，超了就夹住
-     */
-    if (e > LC_ERR_DEADBAND || e < -LC_ERR_DEADBAND)
+    /* ================= 全白：按成因处理 ================= */
     {
-        if (e <= LC_INT_ERR_MAX && e >= -LC_INT_ERR_MAX)
-            s_int_x10 += e * LC_KI;
+        uint32_t white_mm = (s_odo_c - s_white_odo) / 100U;
+        int      keep;
 
-        if (s_int_x10 >  LC_INT_MAX * 10) s_int_x10 =  LC_INT_MAX * 10;
-        if (s_int_x10 < -LC_INT_MAX * 10) s_int_x10 = -LC_INT_MAX * 10;
+        /* 第一次进入全白：按成因选状态 */
+        if (s_elem == EL_NORMAL || s_elem == EL_CROSS || s_elem == EL_RING_TRACK ||
+            s_elem == EL_RING_EXIT)
+        {
+            switch (s_white_cause)
+            {
+                case WC_START:
+                    Line_SetElem(EL_START, now);
+                    break;
+
+                case WC_CORNER:
+                    Line_SetElem(EL_CORNER_ADV, now);
+                    break;
+
+                case WC_EDGE:
+                    Line_SetElem(EL_EDGE, now);
+                    s_dir = (s_last_e > 0) ? (int8_t)1 : (int8_t)-1;
+#if LC_RING_ENABLE
+                    if (s_ring_mode && s_ring_edges < 255U)
+                    {
+                        s_ring_edges++;    /* 绕环时每过一个急弯 +1 */
+                    }
+#endif
+                    break;
+
+                case WC_GAP:
+                    Line_SetElem(EL_GAP, now);
+                    break;
+
+                default:
+                    Line_SetElem(EL_SCAN, now);
+                    s_tries = 0;
+                    s_dir   = (Line_Abs(s_last_e) >= 3) ? (int8_t)((s_last_e > 0) ? 1 : -1)
+                                                         : (int8_t)LC_RING_DIR_FIRST;
+                    break;
+            }
+        }
+
+        switch (s_elem)
+        {
+            /* ---- 发车窗口：直行找线 ---- */
+            case EL_START:
+                if ((now - s_elem_tick) >= LC_START_SEARCH_MS)
+                {
+                    Line_SetElem(EL_SCAN, now);
+                    s_tries = 0;
+                    s_dir   = (int8_t)LC_RING_DIR_FIRST;
+                }
+                Line_Drive(s_v_out, s_v_out, left, right);
+                s_state = LC_LOST;
+                break;
+
+            /* ---- 断路：保持方向直行跨过去 ---- */
+            case EL_GAP:
+                if (white_mm >= (uint32_t)LC_GAP_MAX_MM)
+                {
+                    Line_SetElem(EL_SCAN, now);   /* 缺口没跨过去，转兜底扫角 */
+                    s_tries = 0;
+                    s_dir   = (int8_t)LC_RING_DIR_FIRST;
+                }
+                keep = s_last_steer;
+                if (keep >  LC_GAP_STEER_MAX) keep =  LC_GAP_STEER_MAX;
+                if (keep < -LC_GAP_STEER_MAX) keep = -LC_GAP_STEER_MAX;
+                Line_Drive(s_v_out + keep, s_v_out - keep, left, right);
+                s_state = LC_LOST;
+                break;
+
+            /* ---- 直角：先直行到拐角，再转扫角 ---- */
+            case EL_CORNER_ADV:
+                if ((s_odo_c - s_elem_odo) >= (uint32_t)LC_CORNER_ADV_MM * 100U)
+                {
+                    Line_SetElem(EL_SCAN, now);
+                    s_tries = 0;
+                    s_dir   = (Line_Abs(s_last_e) >= 3) ? (int8_t)((s_last_e > 0) ? 1 : -1)
+                                                         : (int8_t)LC_RING_DIR_FIRST;
+                }
+                Line_Drive(s_v_out, s_v_out, left, right);
+                s_state = LC_LOST;
+                break;
+
+            /* ---- 折角：内轮反转急转追线 ---- */
+            case EL_EDGE:
+                if ((now - s_elem_tick) >= LC_EDGE_TURN_MS)
+                {
+                    Line_SetElem(EL_SCAN, now);   /* 追不上，交给扫角 */
+                    s_tries = 0;
+                }
+                if (s_dir > 0)
+                {
+                    Line_Drive(LC_EDGE_OUTER, LC_EDGE_INNER, left, right);
+                }
+                else
+                {
+                    Line_Drive(LC_EDGE_INNER, LC_EDGE_OUTER, left, right);
+                }
+                s_state = LC_LOST;
+                break;
+
+            /* ---- 圆环：强制转向进环 ---- */
+            case EL_RING_TURN:
+                if ((now - s_elem_tick) >= LC_RING_TURN_MS)
+                {
+                    /* 转完还是全白 = 方向猜错了，反向再试一次 */
+                    if (s_ring_tried == 0)
+                    {
+                        s_ring_tried = 1;
+                        s_dir        = (int8_t)(-s_dir);
+                        Line_SetElem(EL_RING_TURN, now);
+                    }
+                    else
+                    {
+                        /* 两个方向都不对：放弃圆环，交给扫角 */
+                        s_ring_mode = 0;
+                        Line_SetElem(EL_SCAN, now);
+                        s_tries = 0;
+                    }
+                }
+                if (s_dir > 0)
+                {
+                    Line_Drive(LC_RING_TURN_OUTER, LC_RING_TURN_INNER, left, right);
+                }
+                else
+                {
+                    Line_Drive(LC_RING_TURN_INNER, LC_RING_TURN_OUTER, left, right);
+                }
+                s_state = LC_LOST;
+                break;
+
+            /* ---- 兜底扫角 ---- */
+            case EL_SCAN:
+            default:
+                if ((now - s_elem_tick) >= LC_SCAN_MS)
+                {
+                    s_tries++;
+                    if (s_tries >= LC_SCAN_TRIES)
+                    {
+                        /* 两个方向都扫过了：放弃并停车 */
+                        s_state = LC_GIVEUP;
+                        g_line_snap_state = (uint8_t)s_state;
+                        g_line_snap_elem  = (uint8_t)s_elem;
+                        return s_state;
+                    }
+                    s_dir = (int8_t)(-s_dir);
+                    Line_SetElem(EL_SCAN, now);
+                }
+                if (s_dir > 0)
+                {
+                    Line_Drive(LC_SCAN_OUTER, LC_SCAN_INNER, left, right);
+                }
+                else
+                {
+                    Line_Drive(LC_SCAN_INNER, LC_SCAN_OUTER, left, right);
+                }
+                s_state = LC_LOST;
+                break;
+        }
+
+        g_line_snap_e     = (int16_t)s_last_e;
+        g_line_snap_steer = (int16_t)s_dir;
+        g_line_snap_v     = (int16_t)s_v_out;
+        g_line_snap_state = (uint8_t)s_state;
+        g_line_snap_elem  = (uint8_t)s_elem;
     }
-
-    /* ---------- 合成并限幅：P + I + D ---------- */
-    steer  = p + s_int_x10 / 10 + d;
-
-    if (steer >  LC_STEER_MAX) steer =  LC_STEER_MAX;
-    if (steer < -LC_STEER_MAX) steer = -LC_STEER_MAX;
-
-    /* 再按当前基础速度钳一次：必须保证内轮还剩 LC_WHEEL_MIN 的余量。
-     * 否则 base=40、steer=40 时内轮直接算出 0，Motor_Set 会执行短接刹车，
-     * 车就变成"走一下停一下"——这是现场表现为"抖"的另一个来源。
-     * 这样转向能力会随基础速度自动收敛，低速时也不会把内轮甩成负值。 */
-    lim = Line_BaseSpeed() - LC_WHEEL_MIN;
-    if (lim < 0) lim = 0;
-    if (steer >  lim) steer =  lim;
-    if (steer < -lim) steer = -lim;
-
-    /* 差速：偏右 -> 左轮快、右轮慢；偏左相反。两轮都不反转 */
-    s_last_steer = steer;            /* 记住它，丢线消抖期间接着用 */
-    *left  = Line_BaseSpeed() + steer;
-    *right = Line_BaseSpeed() - steer;
-
-    if (*left  > MOTOR_SPEED_MAX) *left  = MOTOR_SPEED_MAX;
-    if (*right > MOTOR_SPEED_MAX) *right = MOTOR_SPEED_MAX;
-    if (*left  < 0)               *left  = 0;
-    if (*right < 0)               *right = 0;
 
     return s_state;
 }
 
-/* ================= 对外查询：巡线实际速度 ================= */
+/* ==================================================================
+ * 对外查询
+ * ================================================================== */
+LC_State_t Line_ControlState(void)
+{
+    return s_state;
+}
+
+int Line_ControlErr(void)
+{
+    return (int)g_line_snap_e;
+}
+
+uint32_t Line_ControlBlackMs(uint32_t now)
+{
+    if (s_band_tick == 0)
+    {
+        return 0;
+    }
+    return now - s_band_tick;
+}
+
+/* 巡线速度上限（菜单值夹过）。返回上限而不是瞬时值，
+ * 这样参数页显示稳定，不会随弯道加减速来回跳。 */
 int Line_RunSpeed(void)
 {
-    return Line_BaseSpeed();
+    return Line_SpeedCap();
+}
+
+/* 已跑里程（mm），标定 LC_FINISH_MIN_ODO 用 */
+uint32_t Line_OdoMm(void)
+{
+    return s_odo_c / 100U;
+}
+
+/* 直道段 steer 平均值（x10），标定 LC_TRIM_X10 用。
+ * 正确标定后这个值应该接近 0；不为 0 就把它填进 LC_TRIM_X10。 */
+int Line_StraightSteerX10(void)
+{
+    if (s_str_cnt == 0)
+    {
+        return 0;
+    }
+    return (int)(s_str_sum * 10 / (int32_t)s_str_cnt);
+}
+
+/* 整数平方根（牛顿法，32 位足够：e<=25、n<=20000，Σe² <= 1.25e7） */
+static uint32_t Line_Isqrt(uint32_t x)
+{
+    uint32_t r = 0;
+    uint32_t b = 1UL << 30;
+
+    while (b > x) b >>= 2;
+    while (b != 0)
+    {
+        if (x >= r + b)
+        {
+            x -= r + b;
+            r  = (r >> 1) + b;
+        }
+        else
+        {
+            r >>= 1;
+        }
+        b >>= 2;
+    }
+    return r;
+}
+
+/* 圈末质量指标：调参时用它做单变量裁决，不要用眼睛。
+ *   rms_e  ：偏差 RMS（x10）。直道稳的一版通常 < 4；画龙的一版会 > 8。
+ *   osc    ：e 过零次数。同样跑 10 秒直道，摆 3 次和摆 15 次是两回事。
+ *   sat_pct：转向打到内轮余量的拍数占比。太高说明"一直在猛打方向"。
+ * rc/整型输出，避免浮点 printf 在 9600 下拖时间。 */
+void Line_Score(int *n, int *rms_e, int *osc, int *sat_pct, int *trim_x100)
+{
+    uint32_t nn = s_sc_n;
+
+    if (n)        *n         = (int)nn;
+    if (osc)      *osc       = (int)s_sc_osc;
+    if (trim_x100)*trim_x100 = (int)s_trim_adapt;
+
+    if (rms_e)
+    {
+        *rms_e = (nn > 0) ? (int)Line_Isqrt(s_sc_se2 / nn) : 0;
+    }
+    if (sat_pct)
+    {
+        *sat_pct = (nn > 0) ? (int)(s_sc_sat * 100U / nn) : 0;
+    }
 }

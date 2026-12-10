@@ -23,6 +23,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "line.h"
+
+extern void App_LineTickIsr(void);   /* 10ms 巡线控制（定义在 main.c） */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -188,7 +190,10 @@ void SysTick_Handler(void)
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
   /* USER CODE BEGIN SysTick_IRQn 1 */
-  Line_TickIsr();                 /* 1ms 分频出 10ms 巡线控制节拍 */
+  if (Line_TickIsr())             /* 1ms 分频；返回 1 = 本次是 10ms 控制节拍 */
+  {
+    App_LineTickIsr();            /* 巡线控制直接在中断里跑，不受主循环阻塞影响 */
+  }
   /* USER CODE END SysTick_IRQn 1 */
 }
 

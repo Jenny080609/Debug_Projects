@@ -46,9 +46,9 @@ const char *Line_ReadSensors(void);
  * ALPHA 越大跟得越紧（越接近原始台阶），越小越平滑但越滞后。
  * BETA  决定横向速度的估计快慢。
  * 调法：直道还有小抖 -> ALPHA 6->5；弯道跟不上 -> ALPHA 6->7。 */
-#define LC_AB_ALPHA_X10       6     /* 位置修正系数 0.6                     */
-#define LC_AB_BETA_X10        2     /* 速度修正系数 0.2                     */
-#define LC_LEAD_TICKS         2     /* 提前量：用 vel 外推几拍后的位置      */
+#define LC_AB_ALPHA_X10      10     /* 位置修正系数 1.0 = 直通原始 e（12-10 对照实验）*/
+#define LC_AB_BETA_X10        0     /* 0 = 不再估速度（12-10 对照实验）     */
+#define LC_LEAD_TICKS         0     /* 0 = 提前量关闭（12-10 对照实验）     */
 #define LC_E_CLAMP            25    /* 估计位置夹幅（x10 档位单位）         */
 #define LC_VEL_CLAMP          6     /* 横向速度夹幅（档/拍）                */
 
@@ -56,9 +56,9 @@ const char *Line_ReadSensors(void);
  * e_pred 单位是"档位 x10"：0=正中，±10=偏一路，±20=偏两路（视场边缘）。
  * steer 单位是"半差速"：left = v + steer，right = v - steer。
  * e>0（线在右）-> steer>0 -> 左轮快 -> 车右转。 */
-#define LC_KP                 9     /* 比例：|e|=10 给 9                    */
+#define LC_KP                14     /* 比例：|e|=10 给 14（复刻老版 0ec6a7a）*/
 #define LC_KP_KNEE           12     /* 分段拐点：超过它加第二段斜率         */
-#define LC_KP_HI              6     /* 第二段斜率：|e|=20 时总共约 21      */
+#define LC_KP_HI              6     /* 第二段斜率：|e|=20 时总共 32（原 28+4）*/
 
 /* ---- D 项：软饱和，不再硬钳 ----
  * !! 2026-12-08 改 !!
@@ -67,7 +67,7 @@ const char *Line_ReadSensors(void);
  * 于是"推过头 -> 反向再推" -> 极限环。这就是"越调越抖"的结构性来源之一。
  * 现在：KD 降到 4，D 先过 LC_D_SOFT_KNEE 的软拐点（越接近上限压缩越狠），
  * 只有在极端情况才碰到 LC_D_OUT_MAX。任何工作点上 D 都还"活着"。 */
-#define LC_KD                 4     /* 阻尼：vel=1（档/拍）给 4             */
+#define LC_KD                 0     /* 阻尼全关：先验证纯 P 到底摆不摆      */
 #define LC_D_SOFT_KNEE        8     /* D 项软拐点：|d| 超过它开始压缩       */
 #define LC_D_OUT_MAX         16     /* D 项硬上限：只兜底，正常碰不到       */
 
@@ -109,7 +109,7 @@ const char *Line_ReadSensors(void);
  * 上车验证：跑一段长直道再停车，看串口 SCORE 行的 trim 值是否稳定下来，
  * 且直道段 e 的均值接近 0。学反了（trim 越跑越大且摆得更凶）就把
  * LC_TRIM_ADAPT_ENABLE 改 0。 */
-#define LC_TRIM_ADAPT_ENABLE  1     /* 1=启用自适应 trim                    */
+#define LC_TRIM_ADAPT_ENABLE  0     /* 0=关（12-10 对照实验）；1=启用自适应 trim */
 #define LC_TRIM_ADAPT_TICKS   25    /* 连续这么多拍(250ms)直道才更新一次    */
 #define LC_TRIM_ADAPT_GAIN     1    /* 每次更新：trim_x100 += e_pred*GAIN   */
 #define LC_TRIM_ADAPT_MAX    600    /* 自适应 trim 限幅 ±6.00（= steer±6）  */
@@ -119,13 +119,17 @@ const char *Line_ReadSensors(void);
  * v_target = v_cap - |e_pred|×LC_V_E_GAIN/10 - |vel|×LC_V_VEL_GAIN
  * 再夹到 [LC_SPEED_MIN, v_cap]，并限制每拍加减速幅度。
  * v_cap = 菜单速度 g_car_speed 夹到 LC_SPEED_CAP。 */
-#define LC_SPEED_CAP         30     /* 巡线速度上限（菜单设再高也只到这）
+#define LC_SPEED_CAP         22     /* 巡线速度上限（菜单设再高也只到这）
                                      * 38 -> 30（2026-12-07）：实车跑过头 + 仍摆动，
                                      * 先把速度降一档。速度一降，同样的延迟
-                                     * 吃掉的赛道距离按比例缩小。 */
+                                     * 吃掉的赛道距离按比例缩小。
+                                     * 30 -> 22（2026-12-10 对照实验）：做"老版控制律
+                                     * + 老版速度"的复刻。注意 22 与 LC_SPEED_MIN
+                                     * 相等，速度调制彻底失效（恒定 22），这是
+                                     * 故意的 —— 少一个变量。 */
 #define LC_SPEED_MIN         22     /* 巡线速度下限（内轮还能带动）           */
 #define LC_V_E_GAIN           7     /* |e| 每 10 降 7 速度（弯道收得更狠）   */
-#define LC_V_VEL_GAIN         2     /* |vel| 每 1 降 2 速度                  */
+#define LC_V_VEL_GAIN         0     /* 0=断开速度耦合（12-10 对照实验）      */
 #define LC_V_ACCEL            1     /* 每拍最多加速多少                     */
 #define LC_V_DECEL            3     /* 每拍最多减速多少（减要快）           */
 
@@ -171,6 +175,7 @@ const char *Line_ReadSensors(void);
 #define LC_GAP_STEER_MAX      8     /* 跨缺口时沿用上次转向，但最多带 8    */
 
 #define LC_CORNER_SEEN_MS   400     /* 距上次横线这么短时间内又全白 = 直角 */
+#define LC_CORNER_MIN_CNT     3     /* 全白前最后压黑 >=3 路 = 正对拐角（L 形）*/
 #define LC_CORNER_MAX_E       8     /* 判直角要求压线时 |e| 小（正对拐角）  */
 #define LC_CORNER_ADV_MM     60     /* 直角后先直行这么远（≈传感器前置）    */
 

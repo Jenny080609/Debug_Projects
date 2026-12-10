@@ -407,6 +407,16 @@ static uint8_t Line_WhiteCause(uint32_t now)
         return WC_CORNER;
     }
 
+    /* 正对直角（第二条判据，ddf3c79 原版就有，V3 重写时漏掉）：
+     * 车正对着拐角开过去，最后压黑 3~4 路，但 |e| 仍接近 0。
+     * 只看 |e| 会把它误判成断路，直冲 220mm 冲出赛道；
+     * 这里用"全白前压了几路线"把它和断路区分开（断路前只压 1~2 路）。 */
+    if (s_last_cnt >= LC_CORNER_MIN_CNT &&
+        Line_Abs(s_last_e) <= LC_CORNER_MAX_E)
+    {
+        return WC_CORNER;
+    }
+
     /* 线从视场边缘溜走 = 折角 */
     if (Line_Abs(s_last_e) >= LC_EDGE_ENTER_E)
     {

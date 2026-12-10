@@ -195,14 +195,15 @@ static void Trace_Dump(void)
  *   osc    e 过零次数：同样时间内摆了几下
  *   sat    转向打到内轮余量的拍数占比
  *   trim   自适应 trim（x100），不是 0 说明左右轮真的不对称
+ *   str    直道段 steer 均值（x10），标定 LC_TRIM_X10 用：不为 0 就填进去
  *   odo    本圈虚拟里程，用来标定 LC_FINISH_MIN_ODO */
 static void Print_LineScore(void)
 {
     int n, rms, osc, sat, trim;
 
     Line_Score(&n, &rms, &osc, &sat, &trim);
-    printf("SCORE n=%d rms_e=%d osc=%d sat=%d%% trim=%d odo=%lu mm\r\n",
-           n, rms, osc, sat, trim, (unsigned long)Line_OdoMm());
+    printf("SCORE n=%d rms_e=%d osc=%d sat=%d%% trim=%d str=%d odo=%lu mm\r\n",
+           n, rms, osc, sat, trim, Line_StraightSteerX10(), (unsigned long)Line_OdoMm());
 }
 /* USER CODE END 0 */
 

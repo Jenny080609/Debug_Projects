@@ -757,9 +757,10 @@ static void MX_USART1_UART_Init(void)
   huart1.Instance = USART1;
   /* 串口波特率：HC-06 蓝牙被锁死在 9600，比赛和蓝牙调试必须用 9600。
    * 但 9600 下逐拍 CSV（1024 行）要导 30 秒，单变量调参的循环会慢到没法忍。
-   * 用 USB-TTL 直连（拔掉蓝牙）调试时，把下面改成 115200，导出降到 3 秒内。
-   * !! 改这里的同时，串口助手也要改成 115200 !! */
-#define UART_BAUD_LINE   9600     /* 调试可改 115200 */
+   * 现在用 USB-TTL 直连（拔掉蓝牙）调参，115200 下同样约 3 秒。
+   * 要恢复蓝牙遥控（HC-06）时，这里必须改回 9600。
+   * !! 改这里的同时，串口助手也要改成一模一样的波特率 !! */
+#define UART_BAUD_LINE   115200   /* 调参直连；蓝牙遥控时改回 9600 */
   huart1.Init.BaudRate = UART_BAUD_LINE;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;

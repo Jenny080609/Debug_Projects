@@ -119,15 +119,19 @@ const char *Line_ReadSensors(void);
  * v_target = v_cap - |e_pred|×LC_V_E_GAIN/10 - |vel|×LC_V_VEL_GAIN
  * 再夹到 [LC_SPEED_MIN, v_cap]，并限制每拍加减速幅度。
  * v_cap = 菜单速度 g_car_speed 夹到 LC_SPEED_CAP。 */
-#define LC_SPEED_CAP         22     /* 巡线速度上限（菜单设再高也只到这）
+#define LC_SPEED_CAP         30     /* 巡线速度上限（菜单设再高也只到这）
                                      * 38 -> 30（2026-12-07）：实车跑过头 + 仍摆动，
                                      * 先把速度降一档。速度一降，同样的延迟
                                      * 吃掉的赛道距离按比例缩小。
-                                     * 30 -> 22（2026-12-10 对照实验）：做"老版控制律
-                                     * + 老版速度"的复刻。注意 22 与 LC_SPEED_MIN
-                                     * 相等，速度调制彻底失效（恒定 22），这是
-                                     * 故意的 —— 少一个变量。 */
-#define LC_SPEED_MIN         22     /* 巡线速度下限（内轮还能带动）           */
+                                     * 30 -> 22（2026-12-10 对照实验）：复刻"老版
+                                     * 控制律 + 老版速度"，22 与 LC_SPEED_MIN
+                                     * 相等，速度调制失效（恒定 22）。
+                                     * 22 -> 30（2026-12-11）：解锁菜单调速。
+                                     * CAP > MIN 才有 22~30 的可用区间；直道 30，
+                                     * 弯道被 LC_V_E_GAIN 拉回 22。
+                                     * 注意 lim = v - 6 跟着变（22->16, 30->24），
+                                     * 不同速度下的 sat% 不可直接比较。 */
+#define LC_SPEED_MIN         20     /* 巡线速度下限（内轮还能带动）           */
 #define LC_V_E_GAIN           7     /* |e| 每 10 降 7 速度（弯道收得更狠）   */
 #define LC_V_VEL_GAIN         0     /* 0=断开速度耦合（12-10 对照实验）      */
 #define LC_V_ACCEL            1     /* 每拍最多加速多少                     */

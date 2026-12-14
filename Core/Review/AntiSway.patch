@@ -1,0 +1,340 @@
+diff --git a/Core/Inc/line.h b/Core/Inc/line.h
+--- a/Core/Inc/line.h
++++ b/Core/Inc/line.h
+@@ -71,6 +71,23 @@
+  * 但整数截断会把 D 吃成 0（dr=1 时 lpf=0，d=0），实测更抖，已回退。
+  * 教训：这条链在 KD=4 下等于关掉 D，本车需要 D 来压过冲。 */
+ #define LC_KD                 20     /* 阻尼（本项乘的是 vel/16，单位更小，系数要大些）*/
++/* 停车按 3 对比三组，基础速度和大偏差转向参数相同。 */
++#define LC_CENTER_KD          4     /* SOFT 小偏差试验值，仅压制中心附近的数字跳变 */
++#define LC_CENTER_MAX_E       5
++#define LC_CALM_KP           10     /* CALM 在 0~10 内较柔和，20 处恢复原增益 */
++#define LC_CALM_KD            4
++typedef enum { LINE_RAW, LINE_FIX, LINE_SOFT, LINE_CALM } Line_Tune_t;
++typedef struct {
++    uint16_t white;     /* 全白总拍数 */
++    uint16_t max_white; /* 单次连续全白的最大拍数 */
++    uint16_t scans;     /* 进入扫线的次数，不重复计算同一次反向扫描 */
++    uint8_t peak;       /* 普通跟线时，原始偏差绝对值的峰值 */
++} Line_Diag_t;
++Line_Diag_t Line_GetDiag(void); /* 停车后读取 */
++void Line_SetTune(Line_Tune_t tune);
++Line_Tune_t Line_GetTune(void);
++const char *Line_TuneName(void);
++
+ #define LC_D_SOFT_KNEE        8     /* D 项软拐点：|d| 超过它开始压缩       */
+ #define LC_D_OUT_MAX         16     /* D 项硬上限：只兜底，正常碰不到       */
+ 
+@@ -235,7 +252,7 @@
+  * LC_TRACE_ENABLE=1 时每拍写一条，停车后由 main.c 的 Trace_Dump 一次倒出。 */
+ #define LC_LOG_ENABLE         1
+ #define LC_LOG_PERIOD_MS    100
+-#define LC_TRACE_ENABLE       1
++#define LC_TRACE_ENABLE       0
+ #define LC_TRACE_LEN       1024     /* 1024 拍 × 10ms ≈ 10.2 秒             */
+ #define LC_BLACK_LOG          1     /* 打印横线持续时长，标定 LC_BAND_MIN_MS*/
+ #define LC_RING_LOG           0     /* 圆环事件日志（会阻塞中断，慎开）     */
+diff --git a/Core/Src/line.c b/Core/Src/line.c
+--- a/Core/Src/line.c
++++ b/Core/Src/line.c
+@@ -128,6 +128,10 @@
+ /* α-β 位置估计器 */
+ static int32_t    s_pos_x16;        /* 位置（档位 x10，再 x16 定点）       */
+ static int32_t    s_vel_x16;        /* 横向速度（档位 x10 / 拍，x16 定点） */
++static int32_t    s_beta_rem;       /* 保留 beta 更新量的小数余数，防 D 在居中后卡住 */
++static Line_Tune_t s_tune = LINE_CALM;
++static Line_Diag_t s_diag;
++static uint16_t s_consecutive_white;
+ static uint8_t    s_est_init;       /* 估计器是否已初始化                  */
+ 
+ /* 传感器历史 */
+@@ -225,6 +229,7 @@
+ 
+ static void Line_SetElem(uint8_t elem, uint32_t now)
+ {
++    if (elem == EL_SCAN && s_elem != EL_SCAN) ++s_diag.scans;
+     s_elem      = elem;
+     s_elem_tick = now;
+     s_elem_odo  = s_odo_c;
+@@ -251,6 +256,7 @@
+ {
+     s_pos_x16  = (int32_t)e * 16;
+     s_vel_x16  = 0;
++    s_beta_rem = 0;
+     s_est_init = 1;
+ }
+ 
+@@ -267,7 +273,18 @@
+     resid = (int32_t)e_raw * 16 - pred;
+ 
+     s_pos_x16 = pred + resid * LC_AB_ALPHA_X10 / 10;
+-    s_vel_x16 = s_vel_x16 + resid * LC_AB_BETA_X10 / 10;
++    if (s_tune == LINE_RAW)
++    {
++        s_vel_x16 += resid * LC_AB_BETA_X10 / 10;
++    }
++    else
++    {
++        /* 例如速度为 -3/16 且已居中，每拍修正 +6/10。
++         * 直接整除时结果一直为 0。保存余数后，累满 10 就能修正 1。 */
++        int32_t dv = resid * LC_AB_BETA_X10 + s_beta_rem;
++        s_vel_x16 += dv / 10;
++        s_beta_rem = dv % 10;
++    }
+ 
+     /* 夹幅：估计器不许跑到视场外去 */
+     if (s_pos_x16 >  (int32_t)LC_E_CLAMP * 16) s_pos_x16 =  (int32_t)LC_E_CLAMP * 16;
+@@ -295,13 +312,25 @@
+ {
+     int ae = Line_Abs(e_pred);
+     int p;
+-    int d  = (int)(s_vel_x16 * LC_KD / 16);
++    /* 中心附近用较小的 D，明显偏出中心或快速回正仍用原来的 D。 */
++    int kd = (s_tune == LINE_SOFT && ae <= LC_CENTER_MAX_E &&
++              Line_Abs((int)s_vel_x16) <= 16 * 2) ? LC_CENTER_KD : LC_KD;
++    int kp = LC_KP;
++    int d;
++    if (s_tune == LINE_CALM)
++    {
++        /* 半格和一格偏差都减少纠偏量。偏到边缘时恢复原来的急弯能力。 */
++        int blend = (ae <= 10) ? 0 : (ae >= 20 ? 10 : ae - 10);
++        kp = LC_CALM_KP + (LC_KP - LC_CALM_KP) * blend / 10;
++        kd = LC_CALM_KD + (LC_KD - LC_CALM_KD) * blend / 10;
++    }
++    d = (int)(s_vel_x16 * kd / 16);
+ 
+     /* P：先吃掉死区再做分段。死区是"减一个常量"，给转向留一点方向盘虚位，
+      * 专治 5 档数字量在中心附近的跳变（e=0 与 e=5 之间来回）被放大成抖动。 */
+     if (ae > LC_ERR_DEADBAND)
+     {
+-        p = (ae - LC_ERR_DEADBAND) * LC_KP / 10;
++        p = (ae - LC_ERR_DEADBAND) * kp / 10;
+ 
+         if (ae > LC_KP_KNEE)
+         {
+@@ -500,6 +529,7 @@
+     s_pos_x16       = 0;
+     s_vel_x16       = 0;
+     s_est_init      = 0;
++    s_beta_rem      = 0;
+ 
+     s_e_raw         = 0;
+     s_last_e        = 0;
+@@ -514,6 +544,9 @@
+ 
+     s_trim_adapt    = 0;
+     s_adapt_ticks   = 0;
++    s_diag.white = s_diag.max_white = s_diag.scans = 0;
++    s_diag.peak = 0;
++    s_consecutive_white = 0;
+     s_sc_n          = 0;
+     s_sc_se         = 0;
+     s_sc_se2        = 0;
+@@ -581,6 +614,13 @@
+     e_raw = (cnt > 0) ? (sum * 10) / cnt : 0;
+     s_e_raw = e_raw;
+     g_line_snap_cnt = (uint8_t)cnt;
++    if (cnt == 0)
++    {
++        ++s_diag.white;
++        if (++s_consecutive_white > s_diag.max_white)
++            s_diag.max_white = s_consecutive_white;
++    }
++    else s_consecutive_white = 0;
+ 
+     /* ---------- 虚拟里程计：按上一拍实际下发的速度累加 ---------- */
+     if (s_v_out > 0)
+@@ -753,6 +793,7 @@
+         s_last_steer = steer;
+ 
+         /* ---- 圈末质量统计（裁决函数用，只统计正常循迹拍）---- */
++        if (Line_Abs(e_raw) > s_diag.peak) s_diag.peak = (uint8_t)Line_Abs(e_raw);
+         s_sc_n++;
+         s_sc_se  += (uint32_t)Line_Abs(e_pred);
+         s_sc_se2 += (uint32_t)(e_pred * e_pred);
+@@ -989,6 +1030,30 @@
+ /* ==================================================================
+  * 对外查询
+  * ================================================================== */
++/* 主循环仅在未发车时切换。每次发车由 Line_ControlReset 清空历史。 */
++void Line_SetTune(Line_Tune_t tune)
++{
++    s_tune = tune;
++}
++
++Line_Tune_t Line_GetTune(void)
++{
++    return s_tune;
++}
++
++const char *Line_TuneName(void)
++{
++    if (s_tune == LINE_RAW) return "RAW";
++    if (s_tune == LINE_FIX) return "FIX";
++    if (s_tune == LINE_SOFT) return "SOFT";
++    return "CALM";
++}
++
++Line_Diag_t Line_GetDiag(void)
++{
++    return s_diag;
++}
++
+ LC_State_t Line_ControlState(void)
+ {
+     return s_state;
+diff --git a/Core/Src/main.c b/Core/Src/main.c
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -92,8 +92,8 @@
+ volatile uint8_t  line_running     = 0;   /* 0=停车，1=跑圈中 */
+ volatile uint32_t line_start_tick  = 0;   /* 发车时刻（HAL_GetTick） */
+ volatile uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒） */
+-volatile uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
+-volatile uint8_t  line_event       = 0;   /* 中断置位：1=到终点 2=放弃，主循环处理 */
++volatile uint8_t  line_end_reason  = 0;   /* 0=待机 1=到终点 2=放弃 3=按键停 */
++volatile uint8_t  line_event       = 0;   /* 1=到终点 2=放弃 3=按键停，主循环处理 */
+ uint32_t line_ui_tick              = 0;   /* 显示计时（只在主循环用） */
+ #if LC_LOG_ENABLE
+ static uint32_t line_log_tick      = 0;   /* 运行日志计时 */
+@@ -194,16 +194,21 @@
+  *   rms_e  偏差 RMS（x10）：摆动幅度，越小越贴线
+  *   osc    e 过零次数：同样时间内摆了几下
+  *   sat    转向打到内轮余量的拍数占比
+- *   trim   自适应 trim（x100），不是 0 说明左右轮真的不对称
+- *   str    直道段 steer 均值（x10），标定 LC_TRIM_X10 用：不为 0 就填进去
++ *   trim   自适应 trim（x100），自适应关闭时恒为零
++ *   str    小偏差拍的 steer 均值（x10），需用直道多次实测确认偏向
+  *   odo    本圈虚拟里程，用来标定 LC_FINISH_MIN_ODO */
+ static void Print_LineScore(void)
+ {
+     int n, rms, osc, sat, trim;
++    Line_Diag_t diag = Line_GetDiag();
+ 
+     Line_Score(&n, &rms, &osc, &sat, &trim);
+-    printf("SCORE n=%d rms_e=%d osc=%d sat=%d%% trim=%d str=%d odo=%lu mm\r\n",
+-           n, rms, osc, sat, trim, Line_StraightSteerX10(), (unsigned long)Line_OdoMm());
++    printf("SCORE n=%d rms_e=%d osc=%d sat=%d%% trim=%d str=%d odo=%lu mm tune=%s cap=%d\r\n",
++           n, rms, osc, sat, trim, Line_StraightSteerX10(), (unsigned long)Line_OdoMm(),
++           Line_TuneName(), Line_RunSpeed());
++    printf("DIAG white=%u maxWhite=%u scan=%u peak=%u\r\n",
++           (unsigned)diag.white, (unsigned)diag.max_white,
++           (unsigned)diag.scans, (unsigned)diag.peak);
+ }
+ /* USER CODE END 0 */
+ 
+@@ -352,7 +357,7 @@
+       else if (sys_state == MODE_LINE)
+       {
+         /* ---------- 巡线子菜单 ---------- */
+-        if (key == 1 && line_running == 0)      /* 按键1：开始巡线 */
++        if (key == 1 && !line_running && !line_event)      /* 按键1：开始巡线 */
+         {
+           Beep_Once();                          /* 先鸣叫（阻塞 100ms），再起跑 */
+           /* 先复位、再放行中断控制：否则复位完成前的一个节拍会用到旧状态 */
+@@ -369,7 +374,30 @@
+           __enable_irq();
+           line_ui_tick     = 0;                 /* 立即刷新界面 */
+           line_slow_tick   = 0;
++          OLED_ShowString(0, 6, "3:Stop + stats     ");
++          OLED_ShowString(0, 7, "4:Stop + back      ");
+           printf("LINE START\r\n");
++        }
++        else if (key == 3 && line_running)
++        {
++          /* 中途按 3 停车并留在本页，便于没有串口时查看本趟数据。 */
++          __disable_irq();
++          if (line_running)
++          {
++            line_running = 0;
++            line_lap_ms = HAL_GetTick() - line_start_tick;
++            line_end_reason = 3;
++            line_event = 3;
++          }
++          __enable_irq();
++          Motor_Stop();
++        }
++        else if (key == 3 && !line_running && !line_event)
++        {
++          Line_Tune_t mode = Line_GetTune();
++          Line_SetTune(mode == LINE_CALM ? LINE_RAW : (Line_Tune_t)(mode + 1));
++          line_ui_tick = 0;
++          line_slow_tick = 0;
+         }
+         else if (key == 4)                      /* 按键4：强制停车并退出 */
+         {
+@@ -517,7 +545,7 @@
+         line_slow_tick = 0;                      /* 立即刷新最终画面 */
+         Beep_Once();
+         printf("LINE END: %s %lu ms\r\n",
+-               (ev == 1) ? "FINISH" : "LOST",
++               (ev == 3) ? "MANUAL" : (ev == 1) ? "FINISH" : "LOST",
+                (unsigned long)line_lap_ms);
+         Print_LineScore();
+ #if LC_TRACE_ENABLE
+@@ -566,6 +594,12 @@
+         else if (line_end_reason == 1)          /* 正常到达终点 */
+         {
+           sprintf(buf, "Last: %lu.%lu s ",
++                  (unsigned long)(line_lap_ms / 1000),
++                  (unsigned long)((line_lap_ms % 1000) / 100));
++        }
++        else if (line_end_reason == 3)
++        {
++          sprintf(buf, "Stop: %lu.%lu s   ",
+                   (unsigned long)(line_lap_ms / 1000),
+                   (unsigned long)((line_lap_ms % 1000) / 100));
+         }
+@@ -619,7 +653,9 @@
+             OLED_ShowString(0, 0, "==== LINE ====");
+             OLED_ShowString(0, 2, line_spaced);
+ 
+-            switch (Line_ControlState())
++            if (line_end_reason == 3)
++              OLED_ShowString(0, 3, "St: MANUAL     ");
++            else switch (Line_ControlState())
+             {
+               case LC_NORMAL: OLED_ShowString(0, 3, "St: NORMAL     "); break;
+               case LC_LOST:   OLED_ShowString(0, 3, "St: LOST       "); break;
+@@ -627,16 +663,31 @@
+               default:        OLED_ShowString(0, 3, "St: GIVEUP     "); break;
+             }
+ 
+-            e  = Line_ControlErr();
+-            ae = (e < 0) ? -e : e;
+-            sprintf(buf, "Err:%c%d        ", (e < 0) ? '-' : '+', ae);
+-            OLED_ShowString(0, 4, buf);
+-
+-            sprintf(buf, "Blk:%lu ms      ",
+-                    (unsigned long)Line_ControlBlackMs(now));
+-            OLED_ShowString(0, 5, buf);
+-
+-            OLED_ShowString(0, 7, "1:Start 4:Back");
++            if (!line_end_reason)
++            {
++              e  = Line_ControlErr();
++              ae = (e < 0) ? -e : e;
++              sprintf(buf, "Err:%c%d        ", (e < 0) ? '-' : '+', ae);
++              OLED_ShowString(0, 4, buf);
++
++              sprintf(buf, "Blk:%lu ms      ",
++                      (unsigned long)Line_ControlBlackMs(now));
++              OLED_ShowString(0, 5, buf);
++            }
++
++            sprintf(buf, "3:Tune %-4s        ", Line_TuneName());
++            OLED_ShowString(0, 6, buf);
++            if (line_end_reason != 0)
++            {
++              Line_Diag_t diag = Line_GetDiag();
++              sprintf(buf, "W:%5u M:%5u    ", (unsigned)diag.white,
++                      (unsigned)diag.max_white);
++              OLED_ShowString(0, 4, buf);
++              sprintf(buf, "Scan:%3u Peak:%2u  ", (unsigned)diag.scans,
++                      (unsigned)diag.peak);
++              OLED_ShowString(0, 5, buf);
++            }
++            OLED_ShowString(0, 7, "1:Start 4:Back     ");
+           }
+         }
+       }

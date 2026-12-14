@@ -137,6 +137,7 @@ static uint8_t    s_last_cnt;       /* 最后一次压到线时的路数        
 static uint32_t   s_white_tick;     /* 全白起始时刻，0 = 当前不是全白      */
 static uint32_t   s_white_odo;      /* 全白起始时的里程                    */
 static uint8_t    s_white_cause;    /* 本次全白的成因                      */
+static uint8_t    s_white_cnt;      /* 连续全白拍数（丢线消抖）            */
 static uint16_t   s_straight_ticks; /* 连续 |e|<=LC_GAP_MAX_E 的拍数，
                                      * 判断路用：全白前必须是直线进来的    */
 
@@ -162,7 +163,6 @@ static uint32_t   s_band_end_tick;  /* 最近一次横线结束的时刻，0 = �
 static uint8_t    s_band_ignore;    /* 1 = 这条横线是起跑线，不算终点      */
 
 /* 转向 */
-static int        s_steer_prev;     /* 上一拍实际输出的转向量（斜率基准）  */
 static int        s_last_steer;     /* 最近一次正常循迹的转向量            */
 
 /* 扫角 */
@@ -199,11 +199,8 @@ static int Line_Abs(int v)
 }
 
 /* 对称软饱和：|v| 超过 knee 之后，斜率逐渐变小，渐近逼近 max，永不硬折。
- *   |v|=knee       -> 原值
- *   |v|→非常大     -> 逼近 max
  * 用途：D 项。硬钳位会让 D 在大偏差时变成常数，"阻尼突然消失"，
- * 控制器在那个区间退化成纯 P —— 这是极限环的经典配方。
- * 软饱和保证任何工作点上 D 都还在动，只是"越接近上限越温和"。 */
+ * 控制器在那个区间退化成纯 P —— 这是极限环的经典配方。 */
 static int Line_SoftSym(int v, int knee, int maxv)
 {
     int s = (v < 0) ? -1 : 1;
@@ -297,16 +294,27 @@ static void Est_Update(int e_raw, int *e_pred, int *vel)
 static int Line_Steer(int e_pred, int *p_out, int *d_out)
 {
     int ae = Line_Abs(e_pred);
-    int p  = ae * LC_KP / 10;
+    int p;
     int d  = (int)(s_vel_x16 * LC_KD / 16);
 
-    if (ae > LC_KP_KNEE)
+    /* P：先吃掉死区再做分段。死区是"减一个常量"，给转向留一点方向盘虚位，
+     * 专治 5 档数字量在中心附近的跳变（e=0 与 e=5 之间来回）被放大成抖动。 */
+    if (ae > LC_ERR_DEADBAND)
     {
-        p += (ae - LC_KP_KNEE) * LC_KP_HI / 10;
+        p = (ae - LC_ERR_DEADBAND) * LC_KP / 10;
+
+        if (ae > LC_KP_KNEE)
+        {
+            p += (ae - LC_KP_KNEE) * LC_KP_HI / 10;
+        }
+        if (e_pred < 0)
+        {
+            p = -p;
+        }
     }
-    if (e_pred < 0)
+    else
     {
-        p = -p;
+        p = 0;                  /* 死区内不打方向，防量化抖 */
     }
 
     /* 软饱和代替硬钳位：大偏差时 D 依然随 vel 变化，只是增益变小 */
@@ -499,6 +507,7 @@ void Line_ControlReset(uint32_t now)
     s_white_tick    = 0;
     s_white_odo     = 0;
     s_white_cause   = WC_SCAN;
+    s_white_cnt     = 0;
     s_straight_ticks = 0;
     s_str_sum       = 0;
     s_str_cnt       = 0;
@@ -516,7 +525,6 @@ void Line_ControlReset(uint32_t now)
     s_band_end_tick = 0;
     s_band_ignore   = 0;
 
-    s_steer_prev    = 0;
     s_last_steer    = 0;
 
     s_dir           = (int8_t)LC_RING_DIR_FIRST;
@@ -549,7 +557,7 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     /* 左 -> 右 的权重：最左 -2，中间 0，最右 +2 */
     static const int8_t w[LINE_SENSOR_NUM] = { -2, -1, 0, 1, 2 };
 
-    int      i, cnt, sum, e_raw, e_pred, vel, steer, p, d, v, lim, slew;
+    int      i, cnt, sum, e_raw, e_pred, vel, steer, p, d, v, lim;
 
     *left  = 0;
     *right = 0;
@@ -609,7 +617,17 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     }
     else
     {
+        /* 从全白（丢线/折角/缺口）回到线的第一拍：估计器必须重新起步。
+         * 否则 s_pos/s_vel 还是丢线前的旧值，resid = 新e − 旧预测 会很大，
+         * vel 被冲到好几格/拍，D 项立刻打出一个 12~16 的尖峰 ——
+         * 车被多推一下，摆得更大，更容易再次丢线，形成正反馈。
+         * 11-28 在每个元素入口都清了 s_de/s_prev_e，这里对应清 s_est_init。 */
+        if (s_white_tick != 0)
+        {
+            s_est_init = 0;
+        }
         s_white_tick = 0;
+        s_white_cnt  = 0;            /* 重新压到线：消抖计数清零 */
         s_last_e     = e_raw;
         s_last_cnt   = (uint8_t)cnt;
 
@@ -708,17 +726,17 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
         Line_TrimAdapt(e_pred, cnt, now);
 
         /* 常驻差速偏置 = 手工初值(LC_TRIM_X10) + 自适应微调(trim_adapt)
-         * 单位统一到 x100 再除，避免整数截断把小的自适应量吃掉。
-         * 放在斜率限制之前，这样它不会干扰 slew 的动态。 */
+         * 单位统一到 x100 再除，避免整数截断把小的自适应量吃掉。 */
         steer += (int)(((int32_t)LC_TRIM_X10 * 10 + s_trim_adapt) / 100);
 
-        /* 斜率限制分两档：大偏差时允许转向更快建立。
-         * 单一的低 slew 在入弯瞬间会"转向跟不上"，车沿切线切进内角；
-         * 但直道上又不能让 slew 太大，否则每个量化台阶都被放大成一下猛打。 */
-        slew = (Line_Abs(e_pred) > LC_SLEW_KNEE) ? LC_STEER_SLEW_HI : LC_STEER_SLEW;
-
-        if (steer > s_steer_prev + slew) steer = s_steer_prev + slew;
-        if (steer < s_steer_prev - slew) steer = s_steer_prev - slew;
+        /* !! 斜率限制已删除（2026-12-13）!!
+         * 原来每拍把 steer 的变化量限到 8（大偏差 14），
+         * e 从 0 跳到 15 要 3 拍(30ms) 才能把转向建立到位。
+         * 这段限幅没有任何闭环依据，纯粹是"怕猛打"的直觉，
+         * 代价是给回路加了 20~30ms 纯相位滞后 —— 在高增益回路里
+         * 直接吃掉相位裕度，是持续摆动的推手。
+         * 11-28 版本没有这一段，转向瞬间到位。
+         * 猛打的问题交给 D 和内轮余量钳位去管，不需要斜率限制。 */
         if (steer >  LC_STEER_MAX) steer =  LC_STEER_MAX;
         if (steer < -LC_STEER_MAX) steer = -LC_STEER_MAX;
 
@@ -732,7 +750,6 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
         if (steer >  lim) steer =  lim;
         if (steer < -lim) steer = -lim;
 
-        s_steer_prev = steer;
         s_last_steer = steer;
 
         /* ---- 圈末质量统计（裁决函数用，只统计正常循迹拍）---- */
@@ -783,6 +800,24 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     {
         uint32_t white_mm = (s_odo_c - s_white_odo) / 100U;
         int      keep;
+
+        /* ---- 丢线消抖：连续 LC_LOST_DEBOUNCE 拍(30ms)全白才确认丢线 ----
+         * 数字灰度单帧漏检很常见。没有这一段时，漏一帧就立刻分发进元素动作：
+         * 若当时 |e|>=15（车正在摆，摆动时正好会到 ±15），成因被判成 WC_EDGE
+         * -> EL_EDGE 内轮反转 -18，车甩一下头；甩头又更容易漏帧，正反馈。
+         * 消抖期间按"上次转向的一半"继续走，并限幅 ±LC_GAP_STEER_MAX，
+         * 这样越过判据那一刻转向量也不会突然放大 4 倍。 */
+        if (s_white_cnt < 255U) s_white_cnt++;
+        if (s_white_cnt < LC_LOST_DEBOUNCE)
+        {
+            keep = s_last_steer / 2;
+            if (keep >  LC_GAP_STEER_MAX) keep =  LC_GAP_STEER_MAX;
+            if (keep < -LC_GAP_STEER_MAX) keep = -LC_GAP_STEER_MAX;
+            Line_Drive(s_v_out + keep, s_v_out - keep, left, right);
+            s_state = LC_NORMAL;
+            g_line_snap_steer = (int16_t)keep;
+            return s_state;
+        }
 
         /* 第一次进入全白：按成因选状态 */
         if (s_elem == EL_NORMAL || s_elem == EL_CROSS || s_elem == EL_RING_TRACK ||

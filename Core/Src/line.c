@@ -241,11 +241,8 @@ static void Line_Drive(int left, int right, int *out_l, int *out_r)
 
 /* ==================================================================
  * 第 2 层：α-β 位置估计
- *   pred  = pos + vel
- *   resid = e_raw - pred
- *   pos  += ALPHA * resid
- *   vel  += BETA  * resid
- * 作用：把 0/±5/±10/±15/±20 五档台阶抹成连续量，并给出横向速度。
+ * 位置和横向速度都放大 16 倍保存，方便用整数表示小数。
+ * 当前 α = 1，位置跟随传感器读数，速度用于计算 D 项。
  * ================================================================== */
 static void Est_Reset(int e)
 {
@@ -267,7 +264,10 @@ static void Est_Update(int e_raw, int *e_pred, int *vel)
     resid = (int32_t)e_raw * 16 - pred;
 
     s_pos_x16 = pred + resid * LC_AB_ALPHA_X10 / 10;
-    s_vel_x16 = s_vel_x16 + resid * LC_AB_BETA_X10 / 10;
+    /* 先加再除，避免小修正被单独截成 0。
+     * 回正后假设速度为 -3、误差为 3，原来 -3 + 6/10 仍是 -3。
+     * 现在 (-30 + 6)/10 得 -2，持续居中就会逐步回到 0。 */
+    s_vel_x16 = (s_vel_x16 * 10 + resid * LC_AB_BETA_X10) / 10;
 
     /* 夹幅：估计器不许跑到视场外去 */
     if (s_pos_x16 >  (int32_t)LC_E_CLAMP * 16) s_pos_x16 =  (int32_t)LC_E_CLAMP * 16;
@@ -287,9 +287,8 @@ static void Est_Update(int e_raw, int *e_pred, int *vel)
 
 /* ==================================================================
  * 第 4 层：转向量
- *   P 用预测位置 e_pred（连续量 + 提前量）
- *   D 直接用估计出来的横向速度，不再对台阶做差分
- * D 走出软饱和，任何工作点上都不会"变成常数"。
+ * P 看黑线偏了多少。D 看黑线往哪边移动、移动多快。
+ * 例如黑线在右侧且正在回中，P 为正，D 为负，减小右转力度。
  * ================================================================== */
 static int Line_Steer(int e_pred, int *p_out, int *d_out)
 {

@@ -94,6 +94,7 @@ volatile uint32_t line_start_tick  = 0;   /* 发车时刻（HAL_GetTick） */
 volatile uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒） */
 volatile uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
 volatile uint8_t  line_event       = 0;   /* 中断置位：1=到终点 2=放弃，主循环处理 */
+static volatile char line_pre[LINE_SENSOR_NUM];  /* 全白前最后一次见黑的五路读数 */
 uint32_t line_ui_tick              = 0;   /* 显示计时（只在主循环用） */
 #if LC_LOG_ENABLE
 static uint32_t line_log_tick      = 0;   /* 运行日志计时 */
@@ -117,6 +118,10 @@ void App_LineTickIsr(void)
 
     s  = Line_ReadSensors();
     st = Line_ControlStep(s, HAL_GetTick(), &sp_l, &sp_r);
+    if (g_line_snap_cnt > 0)
+    {
+        for (int i = 0; i < LINE_SENSOR_NUM; i++) line_pre[i] = s[i];
+    }
 
     g_line_snap_steer = (int16_t)((sp_l - sp_r) / 2);
     g_line_snap_state = (uint8_t)st;
@@ -288,6 +293,7 @@ int main(void)
             case 0: sys_state = MENU_LED;  break;
             case 1: sys_state = MENU_INFO; break;
             case 2: Motor_Stop();          /* 进巡线界面先确保电机停转 */
+                    line_end_reason = 0;
                     Line_ControlReset(HAL_GetTick());   /* 清掉上一轮状态，别残留 FINISH */
                     sys_state = MODE_LINE; break;
             case 3: sys_state = MENU_EXT;  /* 进拓展子菜单，光标回到第一项 */
@@ -571,7 +577,7 @@ int main(void)
         }
         else if (line_end_reason == 2)          /* 找线超时：不算成绩，不显示 Last */
         {
-          sprintf(buf, "GiveUp          ");
+          sprintf(buf, "GiveUp %-9s", Line_StopReason());
         }
         else
         {
@@ -616,7 +622,7 @@ int main(void)
 
           if (!line_running)
           {
-            OLED_ShowString(0, 0, "==== LINE ====");
+            OLED_ShowString(0, 0, "=== LINE C1 === ");
             OLED_ShowString(0, 2, line_spaced);
 
             switch (Line_ControlState())
@@ -629,11 +635,17 @@ int main(void)
 
             e  = Line_ControlErr();
             ae = (e < 0) ? -e : e;
-            sprintf(buf, "Err:%c%d        ", (e < 0) ? '-' : '+', ae);
+            if (line_end_reason == 2 && Line_StopWhiteMs() > 0)
+              sprintf(buf, "E:%+3d Pre:%c%c%c%c%c ", e, line_pre[0], line_pre[1],
+                      line_pre[2], line_pre[3], line_pre[4]);
+            else
+              sprintf(buf, "Err:%c%-2d         ", (e < 0) ? '-' : '+', ae);
             OLED_ShowString(0, 4, buf);
 
-            sprintf(buf, "Blk:%lu ms      ",
-                    (unsigned long)Line_ControlBlackMs(now));
+            if (line_end_reason == 2)
+              sprintf(buf, "White:%3lu ms    ", (unsigned long)Line_StopWhiteMs());
+            else
+              sprintf(buf, "Blk:%lu ms      ", (unsigned long)Line_ControlBlackMs(now));
             OLED_ShowString(0, 5, buf);
 
             OLED_ShowString(0, 7, "1:Start 4:Back");

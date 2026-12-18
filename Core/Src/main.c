@@ -134,7 +134,6 @@ void App_LineTickIsr(void)
 
         r->t     = (uint16_t)(HAL_GetTick() - line_start_tick);
         r->e     = (int8_t)g_line_snap_e;
-        r->steer = (int8_t)((sp_l - sp_r) / 2);
         r->p     = g_line_snap_p;
         r->d     = g_line_snap_d;
         r->v     = (int8_t)g_line_snap_v;
@@ -142,6 +141,11 @@ void App_LineTickIsr(void)
         r->r     = (int8_t)sp_r;
         r->cnt   = g_line_snap_cnt;
         r->state = (uint8_t)st;
+        /* 五路数字量各占一位，导出时还原为原有的五位字符串。 */
+        r->sensors = 0;
+        for (int i = 0; i < LINE_SENSOR_NUM; i++)
+            if (s[i] == '1') r->sensors |= 1U << i;
+        r->mode = Line_TraceMode();
 
         g_trace_total++;                       /* 已写条数，兼作环形写指针 */
     }
@@ -162,13 +166,85 @@ void App_LineTickIsr(void)
 }
 
 #if LC_TRACE_ENABLE
-/* 停车后把逐拍缓冲一次性倒出。
- * 输出是可直接粘进 Excel / Python 的 CSV，列定义见表头那一行。
- *
- * 波特率与耗时：
- *   9600   1024 行 × 约 30 字节 ≈ 31KB ≈ 32 秒
- *   115200 同样的量约 2.7 秒（调试请改下面的 UART_BAUD_LINE）
- * 环形缓冲：先算出有效条数和起始下标，再按时间顺序回绕输出。 */
+/* 16 页日志紧靠参数页之前。Keil 链接时使用实际装载区末地址防止覆盖固件。 */
+#define TRACE_ADDR  0x0800BC00U
+#define TRACE_END   0x0800FC00U
+#define TRACE_MAGIC 0xC102U
+extern const unsigned char Load$$LR$$LR_IROM1$$Limit[];
+typedef struct {
+    uint32_t total;
+    uint16_t crc, magic;
+    LC_TraceRec_t data[LC_TRACE_LEN];
+} TraceFlash;
+typedef char TraceFits[(sizeof(TraceFlash) <= TRACE_END - TRACE_ADDR) ? 1 : -1];
+static const TraceFlash *const saved_trace = (const TraceFlash *)TRACE_ADDR;
+static uint8_t trace_saved, trace_failed;
+
+static unsigned Trace_Bytes(uint32_t total)
+{
+    return (total < LC_TRACE_LEN ? total : LC_TRACE_LEN) * sizeof(LC_TraceRec_t);
+}
+
+static uint16_t Trace_Crc(uint32_t total, const LC_TraceRec_t *data)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t crc = 0xffff;
+    for (unsigned i = 0; i < sizeof(total) + Trace_Bytes(total); i++)
+    {
+        crc ^= i < sizeof(total) ? (uint8_t)(total >> (8 * i)) : *p++;
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+    }
+    return crc;
+}
+
+static void Trace_Load(void)
+{
+    if ((uint32_t)Load$$LR$$LR_IROM1$$Limit > TRACE_ADDR ||
+        saved_trace->magic != TRACE_MAGIC || !saved_trace->total) return;
+    uint32_t total = saved_trace->total;
+    if (Trace_Crc(total, saved_trace->data) != saved_trace->crc) return;
+    for (unsigned i = 0; i < LC_TRACE_LEN && i < total; i++)
+        g_trace_buf[i] = saved_trace->data[i];
+    g_trace_total = total;
+    trace_saved = 1;
+}
+
+static uint8_t Trace_Write(uint32_t addr, const void *src, unsigned bytes)
+{
+    const uint8_t *p = src;
+    for (unsigned i = 0; i < bytes; i += 2)
+    {
+        uint16_t v = p[i] | ((uint16_t)p[i+1] << 8);
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, addr+i, v) != HAL_OK ||
+            *(volatile uint16_t *)(addr+i) != v) return 0;
+    }
+    return 1;
+}
+
+static uint8_t Trace_Save(void)
+{
+    uint32_t total = g_trace_total, page_error;
+    uint16_t crc = Trace_Crc(total, g_trace_buf), magic = TRACE_MAGIC;
+    FLASH_EraseInitTypeDef erase = {0};
+    if (!total || line_running || (uint32_t)Load$$LR$$LR_IROM1$$Limit > TRACE_ADDR)
+        return 0;
+    erase.TypeErase = FLASH_TYPEERASE_PAGES;
+    erase.Banks = FLASH_BANK_1;
+    erase.PageAddress = TRACE_ADDR;
+    erase.NbPages = (TRACE_END - TRACE_ADDR) / FLASH_PAGE_SIZE;
+    if (HAL_FLASH_Unlock() != HAL_OK) return 0;
+    /* 最后写有效标记，避免把中途断电的记录当作完整数据。 */
+    uint8_t ok = HAL_FLASHEx_Erase(&erase, &page_error) == HAL_OK &&
+        Trace_Write((uint32_t)saved_trace->data, g_trace_buf, Trace_Bytes(total)) &&
+        Trace_Write(TRACE_ADDR, &total, sizeof(total)) &&
+        Trace_Write((uint32_t)&saved_trace->crc, &crc, sizeof(crc)) &&
+        Trace_Write((uint32_t)&saved_trace->magic, &magic, sizeof(magic));
+    HAL_FLASH_Lock();
+    return ok;
+}
+
+/* 停车后按键2按时间顺序导出最近一轮记录，可重复发送。 */
 static void Trace_Dump(void)
 {
     uint32_t total = g_trace_total;
@@ -180,15 +256,20 @@ static void Trace_Dump(void)
     uint16_t i;
 
     printf("TRACE n=%u total=%lu\r\n", (unsigned)n, (unsigned long)total);
-    printf("t,e,steer,p,d,v,l,r,cnt,state\r\n");
+    printf("t,e,steer,p,d,v,l,r,cnt,state,S,mode\r\n");
 
     for (i = 0; i < n; i++)
     {
         const LC_TraceRec_t *r = &g_trace_buf[(uint16_t)((start + i) % LC_TRACE_LEN)];
-        printf("%u,%d,%d,%d,%d,%d,%d,%d,%u,%u\r\n",
-               (unsigned)r->t, (int)r->e, (int)r->steer,
+        char sensors[LINE_SENSOR_NUM + 1];
+        for (int j = 0; j < LINE_SENSOR_NUM; j++)
+            sensors[j] = (r->sensors & (1U << j)) ? '1' : '0';
+        sensors[LINE_SENSOR_NUM] = '\0';
+        printf("%u,%d,%d,%d,%d,%d,%d,%d,%u,%u,%s,%u\r\n",
+               (unsigned)r->t, (int)r->e, (r->l - r->r) / 2,
                (int)r->p, (int)r->d, (int)r->v, (int)r->l, (int)r->r,
-               (unsigned)r->cnt, (unsigned)r->state);
+               (unsigned)r->cnt, (unsigned)r->state,
+               sensors, (unsigned)r->mode);
     }
     printf("TRACE END\r\n");
 }
@@ -249,6 +330,9 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+#if LC_TRACE_ENABLE
+  Trace_Load();
+#endif
   Param_Load();                 /* 从 Flash 读回基础速度（无数据则用默认 40） */
   OLED_Init();                  /* OLED 初始化：软件 I2C，PB6=SCL，PB7=SDA */
   Refresh_Display();            /* 上电先显示主菜单 */
@@ -361,6 +445,10 @@ int main(void)
         if (key == 1 && line_running == 0)      /* 按键1：开始巡线 */
         {
           Beep_Once();                          /* 先鸣叫（阻塞 100ms），再起跑 */
+#if LC_TRACE_ENABLE
+          OLED_ShowString(0, 6, "Recording...    ");
+          OLED_ShowString(0, 7, "4:Stop          ");
+#endif
           /* 先复位、再放行中断控制：否则复位完成前的一个节拍会用到旧状态 */
           __disable_irq();
           line_start_tick  = HAL_GetTick();     /* 响完再计时，成绩不含蜂鸣器 */
@@ -370,6 +458,7 @@ int main(void)
           Line_ControlReset(line_start_tick);   /* 状态机复位 */
 #if LC_TRACE_ENABLE
           g_trace_total = 0;
+          trace_saved = trace_failed = 0;
 #endif
           line_running     = 1;
           __enable_irq();
@@ -377,7 +466,23 @@ int main(void)
           line_slow_tick   = 0;
           printf("LINE START\r\n");
         }
-        else if (key == 4)                      /* 按键4：强制停车并退出 */
+#if LC_TRACE_ENABLE
+        else if (key == 3 && !line_running && g_trace_total && !trace_saved)
+        {
+          OLED_ShowString(0, 6, "Saving...       ");
+          trace_saved = Trace_Save();
+          trace_failed = !trace_saved;
+          line_slow_tick = 0;
+        }
+        else if (key == 2 && !line_running && g_trace_total)
+        {
+          OLED_ShowString(0, 6, "Sending...      ");
+          Trace_Dump();
+          OLED_ShowString(0, 6, "Sent. 2:Resend  ");
+          line_slow_tick = HAL_GetTick();
+        }
+#endif
+        else if (key == 4)
         {
           uint8_t was_running;
 
@@ -393,15 +498,21 @@ int main(void)
             line_lap_ms = HAL_GetTick() - line_start_tick;
             printf("LINE ABORT: %lu ms\r\n", (unsigned long)line_lap_ms);
             Print_LineScore();
-#if LC_TRACE_ENABLE
-            Trace_Dump();
-#endif
           }
 
           line_end_reason = 0;                  /* 手动停不算跑完 */
           line_event      = 0;
-          sys_state = MENU_MAIN;
-          Refresh_Display();
+#if LC_TRACE_ENABLE
+          if (was_running)
+          {
+            line_ui_tick = line_slow_tick = 0;
+          }
+          else
+#endif
+          {
+            sys_state = MENU_MAIN;
+            Refresh_Display();
+          }
         }
       }
       else if (sys_state == MENU_PARAM)
@@ -526,9 +637,6 @@ int main(void)
                (ev == 1) ? "FINISH" : "LOST",
                (unsigned long)line_lap_ms);
         Print_LineScore();
-#if LC_TRACE_ENABLE
-        Trace_Dump();
-#endif
       }
 
       /* --- 运行日志：控制已在中断里，打印只占主循环，不再影响控制节拍 --- */
@@ -622,7 +730,11 @@ int main(void)
 
           if (!line_running)
           {
+#if LC_TRACE_ENABLE
+            OLED_ShowString(0, 0, "= C1 FLASH 12s =");
+#else
             OLED_ShowString(0, 0, "=== LINE C1 === ");
+#endif
             OLED_ShowString(0, 2, line_spaced);
 
             switch (Line_ControlState())
@@ -648,7 +760,19 @@ int main(void)
               sprintf(buf, "Blk:%lu ms      ", (unsigned long)Line_ControlBlackMs(now));
             OLED_ShowString(0, 5, buf);
 
-            OLED_ShowString(0, 7, "1:Start 4:Back");
+#if LC_TRACE_ENABLE
+            if (g_trace_total)
+            {
+              unsigned n = g_trace_total < LC_TRACE_LEN ? (unsigned)g_trace_total : LC_TRACE_LEN;
+              if (trace_saved) sprintf(buf, "Saved:%4u 2:TX  ", n);
+              else if (trace_failed) sprintf(buf, "Fail 3:Redo 2:TX");
+              else sprintf(buf, "%4u 3:Save 2:TX ", n);
+              OLED_ShowString(0, 6, buf);
+            }
+            else
+              OLED_ShowString(0, 6, "RAM:  0         ");
+#endif
+            OLED_ShowString(0, 7, "1:Start 4:Back  ");
           }
         }
       }

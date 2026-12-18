@@ -55,6 +55,7 @@ volatile int16_t g_line_snap_v;
 #endif
 
 static int base_speed, drive_speed, odo_speed;
+static int exit_ticks;
 static uint32_t start_ms, distance_x100;
 static int last_error, last_turn, last_count, direction;
 static int bend_ticks, bend_kind, edge_brake, center_ticks;
@@ -71,6 +72,14 @@ static uint32_t action_ms, action_mm, pivot_ms, stop_white_ms;
 
 static int samples, error_squared, swings, last_sign, saturated;
 static int straight_sum, straight_count;
+
+#if LC_TRACE_ENABLE
+uint8_t Line_TraceMode(void)
+{
+    if (white_ticks) return (uint8_t)action;
+    return bend_ticks ? (uint8_t)bend_kind : HOLD;
+}
+#endif
 
 static int Abs(int x)
 {
@@ -97,6 +106,7 @@ uint32_t Line_OdoMm(void)
 void Line_ControlReset(uint32_t now)
 {
     drive_speed = base_speed = Line_RunSpeed();
+    exit_ticks = 0;
     odo_speed = 0;
     start_ms = now;
     distance_x100 = 0;
@@ -181,7 +191,7 @@ static int Line_GetError(const char *s, int *count)
     return *count ? sum / *count : 0;
 }
 
-static int Line_PD(int error)
+static int Line_PD(int error, int count)
 {
     int size = Abs(error);
     int p = 0, d, extra;
@@ -194,7 +204,9 @@ static int Line_PD(int error)
     if (error < 0) p = -p;
 
     /* D 保留上次变化量的 80%，新变化占 20%。放大 16 倍减少整数截断。 */
-    if (pd_ready)
+    if (pd_ready && count == 1 && last_count == 1 && error == 0 && last_error == 0)
+        change_x16 = change_x16 * 2 / 3;  /* 连续两拍仅中探头见线，逐步收掉残余差速 */
+    else if (pd_ready)
         change_x16 = (8 * change_x16 + 2 * (error - last_error) * 16) / 10;
     else
         change_x16 = 0;             /* 刚起步或重新压线，第一拍只用 P */
@@ -260,6 +272,11 @@ static void Line_RememberBend(int error, int count)
         bend_kind = action;
         bend_ticks = LC_CORNER_MEMORY;
     }
+    /* 急转后已靠近中心，窄线再跨到另一侧时，当拍按新偏差纠偏。 */
+    if (bend_ticks && bend_kind != CORNER && center_ticks > 0 &&
+        !branch && count <= 2 && error * direction < 0)
+        bend_ticks = 0;
+
     /* 进直角前可能先扫回中线，保留入口记忆；转过弯后才用回中判出弯。 */
     if (bend_ticks && count <= 2 && Abs(error) <= LC_GAP_MAX_E)
     {
@@ -293,16 +310,29 @@ static void Line_RememberBend(int error, int count)
             bend_ticks = LC_CORNER_MEMORY;
             return;
         }
-        bend_kind = EDGE;
-        bend_ticks = LC_CORNER_MEMORY;
+        /* 普通巡线第一次扫到外侧仍立即纠偏，连续同侧偏离才记为折角。 */
+        if (bend_ticks || branch || (!white_ticks && last_error * side >= 10))
+        {
+            bend_kind = EDGE;
+            bend_ticks = LC_CORNER_MEMORY;
+        }
     }
     direction = side;
 }
 
 static void Line_Normal(int error, int count, int *left, int *right)
 {
-    int turn = Line_PD(error);
+    int turn = Line_PD(error, count);
     int limit;
+
+    /* 急转后刚扫到窄线，先收差速，避免内轮再次刹停。 */
+    if (branch || count >= 3)
+        exit_ticks = 0;
+    else if (white_ticks >= LC_LOST_DEBOUNCE && (action == PIVOT || action == EDGE))
+        exit_ticks = LC_EXIT_SOFT_TICKS;
+    else if (exit_ticks <= LC_EXIT_SOFT_TICKS - LC_EXIT_EDGE_TICKS &&
+             Abs(error) >= LC_EDGE_ENTER_E)
+        exit_ticks = 0;
 
     Line_RememberBend(error, count);
     if (bend_ticks > 0)
@@ -310,6 +340,7 @@ static void Line_Normal(int error, int count, int *left, int *right)
     else if (drive_speed < base_speed)
         drive_speed = Limit(drive_speed + LC_EXIT_STEP, 0, base_speed);
     limit = drive_speed - LC_WHEEL_MIN;
+    if (exit_ticks && limit > LC_EXIT_TURN_LIMIT) limit = LC_EXIT_TURN_LIMIT;
 
     /* 只限制中心附近的尖峰，保留持续偏差的修正能力。 */
     if (count == 4 && !branch && Abs(error) == 5)
@@ -317,7 +348,10 @@ static void Line_Normal(int error, int count, int *left, int *right)
     else if (Abs(error) <= 5)
         turn = Limit(turn * 3 / 4, -LC_CENTER_LIMIT, LC_CENTER_LIMIT);
     else if (count == 1 && Abs(error) == 10)
-        turn = Limit(turn, -LC_STEP_LIMIT, LC_STEP_LIMIT);
+    {
+        int cap = (bend_ticks || branch) ? LC_BEND_STEP_LIMIT : LC_STEP_LIMIT;
+        turn = Limit(turn, -cap, cap);
+    }
     /* 回中时 D 可以减小转向，但不能让仍在右侧的黑线触发左转，反之亦然。 */
     if (turn * error < 0 || (bend_ticks && turn * direction < 0 && error != 0))
         turn = 0;
@@ -335,7 +369,7 @@ static void Line_Normal(int error, int count, int *left, int *right)
     else
         straight_ticks = 0;
 
-    edge_brake = count == 1 && error * direction == 20 &&
+    edge_brake = !exit_ticks && count == 1 && error * direction == 20 &&
                  Abs(last_error) >= LC_EDGE_ENTER_E && error * last_error > 0 &&
                  white_ticks < LC_LOST_DEBOUNCE;
     if (edge_brake)
@@ -346,6 +380,7 @@ static void Line_Normal(int error, int count, int *left, int *right)
         *right = drive_speed - turn;
     }
 
+    if (exit_ticks) exit_ticks--;
     last_error = error;
     last_count = count;
     last_turn = turn;
@@ -357,6 +392,7 @@ static LC_State_t Line_Black(uint32_t now, int *left, int *right)
 {
     uint32_t here = Line_OdoMm();
     uint32_t spacing = here - marker_mm;
+    exit_ticks = 0;
 
     if (black_ticks == 0) black_start_ms = now;
     black_ticks++;
@@ -383,6 +419,8 @@ static LC_State_t Line_Black(uint32_t now, int *left, int *right)
 static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
 {
     uint32_t travel, elapsed;
+    int at_edge = Abs(last_error) >= LC_EDGE_ENTER_E;
+    exit_ticks = 0;
 
     if (!last_count) return LC_GIVEUP;  /* 发车时全白，电机不启动 */
     pd_ready = center_ticks = 0;
@@ -392,6 +430,9 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
         action_mm = Line_OdoMm();
         if (bend_ticks > 0)
             action = bend_kind;
+        /* 外侧窄线紧接全白时保留急转能力，短暂漏检不写入弯道记忆。 */
+        else if (last_count <= 2 && last_error * direction >= LC_EDGE_ENTER_E)
+            action = EDGE;
         else if (straight_ticks >= LC_GAP_STRAIGHT_TICKS && !in_ring)
             action = GAP;
         else
@@ -407,6 +448,18 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
     if (action == PIVOT && now - pivot_ms >= LC_CORNER_TURN_MS) return LC_GIVEUP;
     if (action == EDGE && elapsed >= LC_EDGE_TURN_MS) return LC_GIVEUP;
 
+    /* 两段时间都从首次全白算起，不延长停车时限。 */
+    if (action == EDGE && elapsed < (at_edge ? LC_EDGE_SOFT_MS : LC_EDGE_CENTER_MS))
+    {
+        int cap = at_edge ? LC_STEP_LIMIT : LC_SEARCH_STEER;
+        int keep = direction * Limit(last_turn * direction, 0, cap);
+        *left = drive_speed + keep;
+        *right = drive_speed - keep;
+        if (white_ticks < LC_LOST_DEBOUNCE) return LC_NORMAL;
+        straight_ticks = bend_ticks = 0;
+        return LC_LOST;
+    }
+
     if (white_ticks < LC_LOST_DEBOUNCE)
     {
         /* 直道漏检轻修，折角不能突然松掉转向。 */
@@ -416,7 +469,7 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
             Line_EdgeBrake(left, right);
             return LC_NORMAL;
         }
-        if (bend_ticks > 0)
+        if (bend_ticks > 0 || action == EDGE)
         {
             keep = direction * (drive_speed / 3);
             if (last_turn * direction > drive_speed / 3)
@@ -427,10 +480,24 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
         return LC_NORMAL;
     }
     straight_ticks = bend_ticks = 0;
-    if (action == HOLD || action == GAP)
+    if (action == HOLD)
     {
-        /* 没有弯道依据时不持续打方向。确认过的长直道保持原速跨断路。 */
-        *left = *right = action == HOLD ? LC_SPEED_MIN : base_speed;
+        int turn = 0;
+        /* 仅凭最后的窄线判断方向。居中或宽线消失时不猜左右。 */
+        if (elapsed >= LC_LOST_DEBOUNCE * LC_TICK_MS &&
+            elapsed < LC_SEARCH_END_MS && last_count <= 2 &&
+            Abs(last_error) > LC_ERR_DEADBAND)
+        {
+            turn = last_error > 0 ? LC_SEARCH_STEER : -LC_SEARCH_STEER;
+            if (elapsed >= LC_SEARCH_BACK_MS) turn = -turn;
+        }
+        *left = LC_SPEED_MIN + turn;
+        *right = LC_SPEED_MIN - turn;
+        return LC_LOST;
+    }
+    if (action == GAP)
+    {
+        *left = *right = base_speed;
         return LC_LOST;
     }
 

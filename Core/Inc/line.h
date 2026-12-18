@@ -13,7 +13,8 @@
 #define LC_KD                  4    /* D 作用于平滑后的偏差变化量 */
 #define LC_ERR_DEADBAND        2    /* 先扣除小偏差，减轻直道摆动 */
 #define LC_CENTER_LIMIT        3    /* 偏差在半格内时，单轮最多加减 3 */
-#define LC_STEP_LIMIT         10    /* 直道单探头偏一格，限制纠偏幅度 */
+#define LC_STEP_LIMIT          7    /* 普通巡线单探头偏一格 */
+#define LC_BEND_STEP_LIMIT    10    /* 弯道记忆或分叉中保留原纠偏力度 */
 #define LC_KP_KNEE            12    /* 超过这个偏差后加强转向 */
 #define LC_KP_HI               6
 #define LC_WHEEL_MIN           6    /* 正常巡线时内轮保持前进 */
@@ -35,19 +36,27 @@
 
 /* 五路持续全白才判丢线，任一路重新压黑立即清零计时。 */
 #define LC_LOST_DEBOUNCE       3    /* 第 3 拍开始处理弯道或断路，不直接停车 */
-#define LC_LOST_STOP_MS      300U   /* 普通路段短暂漏检时低速直行，到时仍全白才停 */
+#define LC_LOST_STOP_MS      400U   /* 普通路段从首次全白计时，找线不延长时限 */
+#define LC_SEARCH_STEER        3    /* 普通找线时单轮增减量 */
+#define LC_SEARCH_BACK_MS    150U   /* 改向一次 */
+#define LC_SEARCH_END_MS     300U   /* 结束找线，低速直行 */
 #define LC_STRICT_STOP         0    /* 1：所有路段都按普通时间停车，不能跨长断路 */
 #define LC_GAP_MAX_E           5
 #define LC_GAP_STRAIGHT_TICKS 15
-#define LC_WHITE_MAX_MS      680U   /* 连续全白的最长时间，含断路 */
+#define LC_WHITE_MAX_MS      800U   /* 连续全白的最长时间，含断路 */
 #define LC_BEND_SPEED         22    /* 弯道入口及刚找回线时的速度上限 */
 #define LC_EXIT_STEP           1    /* 回中后每 10 ms 恢复的速度 */
+#define LC_EXIT_SOFT_TICKS    12    /* 急转重新见线后最多缓和 120 ms */
+#define LC_EXIT_EDGE_TICKS     4    /* 仍在外侧时最多缓和 40 ms */
+#define LC_EXIT_TURN_LIMIT     7
 #define LC_CORNER_ADV_MM      24    /* 从首次全白起，边走边转的估算距离 */
 #define LC_CORNER_MEMORY       8    /* 允许黑线从同侧三路移到外沿，或短暂回中 */
 #define LC_CORNER_TURN_MS    400U   /* 从内轮开始反转算，前移不占用这个时间 */
 #define LC_CORNER_INNER      (-32)  /* 直角减小前冲，外轮与内轮差速为 77 */
 #define LC_CORNER_OUTER       45
 #define LC_EDGE_ENTER_E       15
+#define LC_EDGE_SOFT_MS       60U   /* 最外侧丢线后先向前纠偏，避免短暂漏检时反转 */
+#define LC_EDGE_CENTER_MS    120U   /* 靠近中心后丢线，等待相邻探头接回 */
 #define LC_EDGE_TURN_MS      400U   /* 左右折角从首次全白开始计时 */
 #define LC_EDGE_INNER        (-32)
 #define LC_EDGE_OUTER         48
@@ -56,7 +65,7 @@
 #define LC_BLACK_LOG           1
 #define LC_LOG_ENABLE          0
 #define LC_LOG_PERIOD_MS     100
-#define LC_TRACE_ENABLE        0
+#define LC_TRACE_ENABLE        1
 
 typedef enum {
     LC_NORMAL, LC_LOST, LC_FINISH, LC_GIVEUP
@@ -83,11 +92,12 @@ extern volatile uint8_t g_line_black_evt;
 extern volatile uint32_t g_line_black_ms;
 
 #if LC_TRACE_ENABLE
-#define LC_TRACE_LEN 1024
+#define LC_TRACE_LEN 1200   /* 10 ms 一条，保留最近 12 秒 */
+uint8_t Line_TraceMode(void);
 typedef struct {
     uint16_t t;
-    int8_t e, steer, p, d, v, l, r;
-    uint8_t cnt, state;
+    int8_t e, p, d, v, l, r;
+    uint8_t cnt, state, sensors, mode;
 } LC_TraceRec_t;
 
 extern LC_TraceRec_t g_trace_buf[LC_TRACE_LEN];

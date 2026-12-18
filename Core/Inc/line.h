@@ -51,15 +51,12 @@
 #define LC_EXIT_TURN_LIMIT     7
 #define LC_CORNER_ADV_MM      24    /* 从首次全白起，边走边转的估算距离 */
 #define LC_CORNER_MEMORY       8    /* 允许黑线从同侧三路移到外沿，或短暂回中 */
-#define LC_CORNER_TURN_MS    400U   /* 从内轮开始反转算，前移不占用这个时间 */
-#define LC_CORNER_INNER      (-32)  /* 直角减小前冲，外轮与内轮差速为 77 */
-#define LC_CORNER_OUTER       45
+#define LC_PIVOT_MS          400U   /* 直角和折角都从首次反转内轮开始计时 */
+#define LC_PIVOT_INNER       (-32)
+#define LC_PIVOT_OUTER        45
 #define LC_EDGE_ENTER_E       15
 #define LC_EDGE_SOFT_MS       60U   /* 最外侧丢线后先向前纠偏，避免短暂漏检时反转 */
 #define LC_EDGE_CENTER_MS    120U   /* 靠近中心后丢线，等待相邻探头接回 */
-#define LC_EDGE_TURN_MS      400U   /* 左右折角从首次全白开始计时 */
-#define LC_EDGE_INNER        (-32)
-#define LC_EDGE_OUTER         48
 
 /* 保留停车统计和横线时长，默认不输出长串逐拍记录。 */
 #define LC_BLACK_LOG           1

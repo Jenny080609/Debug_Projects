@@ -67,7 +67,7 @@ static int fork_ticks, in_ring, branch;
 static uint32_t fork_mm;
 
 enum { HOLD, GAP, CORNER, EDGE, PIVOT };
-static int action, white_ticks;
+static int action, white_ticks, pivot_active;
 static uint32_t action_ms, action_mm, pivot_ms, stop_white_ms;
 
 static int samples, error_squared, swings, last_sign, saturated;
@@ -124,6 +124,7 @@ void Line_ControlReset(uint32_t now)
     white_ticks = 0;
     action_ms = now;
     action_mm = 0;
+    pivot_active = 0;
     pivot_ms = stop_white_ms = 0;
 
     samples = error_squared = swings = last_sign = saturated = 0;
@@ -437,7 +438,6 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
             action = GAP;
         else
             action = HOLD;
-        if (action == PIVOT) pivot_ms = now;
     }
     white_ticks++;
     elapsed = now - action_ms;
@@ -445,11 +445,9 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
     if (elapsed >= LC_WHITE_MAX_MS) return LC_GIVEUP;
     if ((action == HOLD || LC_STRICT_STOP) && elapsed >= LC_LOST_STOP_MS)
         return LC_GIVEUP;
-    if (action == PIVOT && now - pivot_ms >= LC_CORNER_TURN_MS) return LC_GIVEUP;
-    if (action == EDGE && elapsed >= LC_EDGE_TURN_MS) return LC_GIVEUP;
-
-    /* 两段时间都从首次全白算起，不延长停车时限。 */
-    if (action == EDGE && elapsed < (at_edge ? LC_EDGE_SOFT_MS : LC_EDGE_CENTER_MS))
+    /* 首次直角仍按距离前移。急转后重新见线又漏检，先等待相邻探头接回。 */
+    if (!pivot_active && (action == EDGE || action == PIVOT) &&
+        elapsed < (at_edge ? LC_EDGE_SOFT_MS : LC_EDGE_CENTER_MS))
     {
         int cap = at_edge ? LC_STEP_LIMIT : LC_SEARCH_STEER;
         int keep = direction * Limit(last_turn * direction, 0, cap);
@@ -512,18 +510,17 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
             return LC_LOST;
         }
         action = PIVOT;
-        pivot_ms = now;
-    }
-    if (action == PIVOT)
-    {
-        *left  = direction > 0 ? LC_CORNER_OUTER : LC_CORNER_INNER;
-        *right = direction > 0 ? LC_CORNER_INNER : LC_CORNER_OUTER;
-        return LC_LOST;
     }
 
-    /* 只按已识别的弯道方向转，不再反向扫线。 */
-    *left  = direction > 0 ? LC_EDGE_OUTER : LC_EDGE_INNER;
-    *right = direction > 0 ? LC_EDGE_INNER : LC_EDGE_OUTER;
+    /* 保留 EDGE/PIVOT 来源用于出弯和日志，共用急转指令和超时。 */
+    if (!pivot_active)
+    {
+        pivot_active = 1;
+        pivot_ms = now;
+    }
+    if (now - pivot_ms >= LC_PIVOT_MS) return LC_GIVEUP;
+    *left  = direction > 0 ? LC_PIVOT_OUTER : LC_PIVOT_INNER;
+    *right = direction > 0 ? LC_PIVOT_INNER : LC_PIVOT_OUTER;
     return LC_LOST;
 }
 
@@ -566,7 +563,7 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
         stop_white_ms = now - action_ms;
 
     /* 只要五路中有一路压黑，下次全白就从头计时。 */
-    if (count > 0) white_ticks = 0;
+    if (count > 0) white_ticks = pivot_active = 0;
     odo_speed = Limit((*left + *right) / 2, 0, LC_SPEED_CAP);
     g_line_snap_cnt = (uint8_t)count;
     g_line_snap_e = (int16_t)last_error;

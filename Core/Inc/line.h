@@ -49,10 +49,11 @@
 #define LC_EXIT_SOFT_TICKS    12    /* 急转重新见线后最多缓和 120 ms */
 #define LC_EXIT_EDGE_TICKS     4    /* 仍在外侧时最多缓和 40 ms */
 #define LC_EXIT_TURN_LIMIT     7
-#define LC_CORNER_ADV_MM      24    /* 从首次全白起，边走边转的估算距离 */
+#define LC_CORNER_ADV_MM      18    /* 从首次全白起，边走边转的估算距离 */
 #define LC_CORNER_MEMORY       8    /* 允许黑线从同侧三路移到外沿，或短暂回中 */
+#define LC_PIVOT_BRAKE_MS     20U  /* One brake pulse on corner exit */
 #define LC_PIVOT_MS          400U   /* 直角和折角都从首次反转内轮开始计时 */
-#define LC_PIVOT_INNER       (-32)
+#define LC_PIVOT_INNER       (-25)
 #define LC_PIVOT_OUTER        45
 #define LC_EDGE_ENTER_E       15
 #define LC_EDGE_SOFT_MS       60U   /* 最外侧丢线后先向前纠偏，避免短暂漏检时反转 */

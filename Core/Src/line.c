@@ -58,7 +58,7 @@ static int base_speed, drive_speed, odo_speed;
 static int exit_ticks;
 static uint32_t start_ms, distance_x100;
 static int last_error, last_turn, last_count, direction;
-static int bend_ticks, bend_kind, edge_brake, center_ticks;
+static int bend_ticks, bend_kind, edge_brake, soft_edge, center_ticks;
 static int change_x16, pd_ready, straight_ticks;
 
 static int black_ticks, have_marker;
@@ -68,6 +68,8 @@ static uint32_t fork_mm;
 
 enum { HOLD, GAP, CORNER, EDGE, PIVOT };
 static int action, white_ticks, pivot_active;
+static int brake_pending, brake_active;
+static uint32_t brake_start_ms;
 static uint32_t action_ms, action_mm, pivot_ms, stop_white_ms;
 
 static int samples, error_squared, swings, last_sign, saturated;
@@ -111,7 +113,7 @@ void Line_ControlReset(uint32_t now)
     start_ms = now;
     distance_x100 = 0;
     last_error = last_turn = last_count = 0;
-    bend_ticks = edge_brake = center_ticks = 0;
+    bend_ticks = edge_brake = soft_edge = center_ticks = 0;
     bend_kind = HOLD;
     direction = 1;
     change_x16 = pd_ready = straight_ticks = 0;
@@ -126,6 +128,8 @@ void Line_ControlReset(uint32_t now)
     action_mm = 0;
     pivot_active = 0;
     pivot_ms = stop_white_ms = 0;
+    brake_pending = brake_active = 0;
+    brake_start_ms = 0;
 
     samples = error_squared = swings = last_sign = saturated = 0;
     straight_sum = straight_count = 0;
@@ -370,7 +374,14 @@ static void Line_Normal(int error, int count, int *left, int *right)
     else
         straight_ticks = 0;
 
-    edge_brake = !exit_ticks && count == 1 && error * direction == 20 &&
+    /* Inner sensor -> white -> same-side outer sensor can be straight-line drift. */
+    if (branch || count != 1 || Abs(error) != 20 ||
+        (bend_ticks && (bend_kind == CORNER || bend_kind == PIVOT)))
+        soft_edge = 0;
+    else if (white_ticks || last_error != error)
+        soft_edge = white_ticks && last_count == 1 && last_error == error / 2;
+
+    edge_brake = !soft_edge && !exit_ticks && count == 1 && error * direction == 20 &&
                  Abs(last_error) >= LC_EDGE_ENTER_E && error * last_error > 0 &&
                  white_ticks < LC_LOST_DEBOUNCE;
     if (edge_brake)
@@ -408,7 +419,7 @@ static LC_State_t Line_Black(uint32_t now, int *left, int *right)
         have_marker = 1;
     }
 
-    pd_ready = straight_ticks = edge_brake = center_ticks = 0;
+    pd_ready = straight_ticks = edge_brake = soft_edge = center_ticks = 0;
     if (black_ticks >= LC_BAND_TICKS) bend_ticks = 0;
     else if (bend_ticks > 0) bend_ticks--;
     last_turn = last_error = 0;
@@ -563,6 +574,35 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
         stop_white_ms = now - action_ms;
 
     /* 只要五路中有一路压黑，下次全白就从头计时。 */
+    /* pivot_active survives until the first frame back on the line.
+       Only a confirmed corner can arm the brake, never an EDGE search. */
+    if (state == LC_FINISH || state == LC_GIVEUP || branch || in_ring ||
+        count >= 3 || (pivot_active && !count))
+        brake_pending = brake_active = 0;
+    else if (pivot_active && action == PIVOT)
+    {
+        brake_pending = 1;
+        brake_start_ms = now;
+    }
+
+    if (brake_pending)
+    {
+        if (now - brake_start_ms >= LC_EXIT_SOFT_TICKS * LC_TICK_MS)
+            brake_pending = 0;
+        else if (count == 1 && error == 0)
+        {
+            brake_pending = 0;
+            brake_active = 1;
+            brake_start_ms = now;
+        }
+    }
+    if (brake_active)
+    {
+        if (now - brake_start_ms < LC_PIVOT_BRAKE_MS)
+            *left = *right = 0;
+        else
+            brake_active = 0;
+    }
     if (count > 0) white_ticks = pivot_active = 0;
     odo_speed = Limit((*left + *right) / 2, 0, LC_SPEED_CAP);
     g_line_snap_cnt = (uint8_t)count;

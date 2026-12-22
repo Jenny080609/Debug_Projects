@@ -30,7 +30,7 @@ extern uint8_t g_car_speed;          /* 当前基础速度 0~100，巡线/直行
                                        * 仍然不等，直道上会持续缓慢偏航 ——
                                        * 表现就是 0.5~1s 周期的画龙。
                                        * 标定：两个轮子分别给刚好能转的占空比。 */
-#define MOTOR_MIN_DRIVE_R      25    /* 右轮启动死区占空比（实测标定）         */
+#define MOTOR_MIN_DRIVE_R      22    /* 右轮启动死区占空比（实测标定）         */
 #define MOTOR_MIN_DRIVE        25    /* 仅 Motor_DutyOf() 调试显示用，不参与输出*/
 #define MOTOR_LINEARIZE         1    /* 1=死区补偿线性化：指令值≈实际转速百分比
                                       * 0=直接用指令值当占空比（旧行为） */

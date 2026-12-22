@@ -64,7 +64,8 @@ static int change_x16, pd_ready, straight_ticks;
 static int black_ticks, have_marker;
 static uint32_t black_start_ms, marker_mm;
 static int fork_ticks, in_ring, branch;
-static uint32_t fork_mm;
+static uint32_t fork_mm, guide_start;
+static int guiding, guide_seen, guide_center;
 
 enum { HOLD, GAP, CORNER, EDGE, PIVOT };
 static int action, white_ticks, pivot_active;
@@ -78,7 +79,9 @@ static int straight_sum, straight_count;
 #if LC_TRACE_ENABLE
 uint8_t Line_TraceMode(void)
 {
+    if (guiding) return 5;
     if (white_ticks) return (uint8_t)action;
+    if (in_ring && !bend_ticks) return 6;
     return bend_ticks ? (uint8_t)bend_kind : HOLD;
 }
 #endif
@@ -121,7 +124,8 @@ void Line_ControlReset(uint32_t now)
     black_ticks = have_marker = 0;
     black_start_ms = marker_mm = 0;
     fork_ticks = in_ring = branch = 0;
-    fork_mm = 0;
+    fork_mm = guide_start = 0;
+    guiding = guide_seen = guide_center = 0;
     action = HOLD;
     white_ticks = 0;
     action_ms = now;
@@ -139,15 +143,21 @@ void Line_ControlReset(uint32_t now)
 }
 
 /* 只在黑线中间有白点时选支。弯道连续压住三路不会触发。 */
-static int Line_Branch(int split, int first, int last)
+static int Line_Branch(uint32_t now, int split, int first, int last, int count)
 {
     uint32_t travel = Line_OdoMm() - fork_mm;
 
+    if (guiding) return 0;
     if (in_ring && travel > LC_RING_MAX_MM) in_ring = 0;
-    /* 右入环必须真的看到右支，只有左支和中线时不能提前记为进环。 */
-    if (!in_ring && !branch && ((LC_RING_DIR > 0 && last <= 2) ||
-                                (LC_RING_DIR < 0 && first >= 2)))
-        split = 0;
+    /* Entry: two separated marks, one beyond center on the chosen side.
+       Count consecutive splits even as the marks move between sensors. */
+    if (!in_ring && !branch)
+    {
+        int center = LINE_SENSOR_NUM / 2;
+        int target_seen = LC_RING_DIR > 0 ? last > center : first < center;
+        if (count != 2 || black_ticks || !target_seen)
+            split = 0;
+    }
     if (!split || !LC_RING_DIR)
     {
         fork_ticks = 0;
@@ -160,9 +170,12 @@ static int Line_Branch(int split, int first, int last)
     {
         if (!in_ring && (fork_mm == 0 || travel > 300))
         {
-            branch = LC_RING_DIR;
-            in_ring = 1;
-            fork_mm = Line_OdoMm();
+            guiding = 1;
+            guide_start = now;
+            guide_seen = guide_center = 0;
+            bend_ticks = center_ticks = straight_ticks = exit_ticks = 0;
+            edge_brake = soft_edge = pd_ready = 0;
+            direction = LC_RING_DIR;
         }
         else if (in_ring && travel >= LC_RING_MIN_MM)
         {
@@ -175,7 +188,7 @@ static int Line_Branch(int split, int first, int last)
 }
 
 /* 11011 对应 0，11001 对应 +5。负数向左转，正数向右转。 */
-static int Line_GetError(const char *s, int *count)
+static int Line_GetError(const char *s, int *count, uint32_t now)
 {
     int i, sum = 0, first = -1, last = -1;
     int side;
@@ -190,7 +203,7 @@ static int Line_GetError(const char *s, int *count)
         (*count)++;
     }
 
-    side = Line_Branch(*count >= 2 && last - first + 1 > *count, first, last);
+    side = Line_Branch(now, *count >= 2 && last - first + 1 > *count, first, last, *count);
     if (side > 0) return (last - 2) * 10;
     if (side < 0) return (first - 2) * 10;
     return *count ? sum / *count : 0;
@@ -440,7 +453,9 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
     {
         action_ms = now;
         action_mm = Line_OdoMm();
-        if (bend_ticks > 0)
+        if (guiding)
+            action = HOLD;
+        else if (bend_ticks > 0)
             action = bend_kind;
         /* 外侧窄线紧接全白时保留急转能力，短暂漏检不写入弯道记忆。 */
         else if (last_count <= 2 && last_error * direction >= LC_EDGE_ENTER_E)
@@ -535,9 +550,59 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
     return LC_LOST;
 }
 
+/* The guide runs only after a confirmed fork. Keep the original deadline. */
+static int Line_EntryTurn(const char *s, uint32_t now, int count, int error)
+{
+    int offset = error * LC_RING_DIR;
+    int turn = base_speed - LC_WHEEL_MIN;
+
+    if (!guiding) return 0;
+    if (count == LINE_SENSOR_NUM || now - guide_start >= LC_RING_GUIDE_MS)
+    {
+        guiding = 0;
+        return 0;
+    }
+
+    /* 10101: both inner sensors see black. Follow the selected arm,
+       but do not count the averaged zero error as a centered line. */
+    if (count == 2 && s[1] == '0' && s[3] == '0')
+    {
+        guide_seen = 1;  /* Keep full entry steering while both arms are visible. */
+    }
+    else if (count == 1 && offset > 0)
+    {
+        guide_seen = 1;
+        if (offset == 10) turn = LC_STEP_LIMIT;
+    }
+    else if (count == 2 && offset == 15)
+        guide_seen = 1;
+    else if (count == 2 && offset == 5 && s[2] == '0')
+    {
+        guide_seen = 1;
+        turn = LC_CENTER_LIMIT;
+    }
+    else if (count && offset < 0)
+        guide_seen = 0;
+
+    if (count == 1 && error == 0)
+    {
+        turn = 0;
+        if (guide_seen && ++guide_center >= LC_FORK_TICKS)
+        {
+            in_ring = 1;
+            fork_mm = Line_OdoMm();
+            guiding = 0;
+        }
+    }
+    else
+        guide_center = 0;
+
+    return LC_RING_DIR * turn;
+}
+
 LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
 {
-    int count, error;
+    int count, error, turn;
     LC_State_t state = Line_ControlState();
 
     *left = *right = 0;
@@ -545,7 +610,7 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
 
     /* 用上一拍两轮平均指令估算前进量，转向时不按直道速度累计。 */
     distance_x100 += (uint32_t)odo_speed * LC_ODO_PER_SPEED / 10U;
-    error = Line_GetError(s, &count);
+    error = Line_GetError(s, &count, now);
     if (count < LINE_SENSOR_NUM && black_ticks > 0)
     {
         g_line_black_ms = now - black_start_ms;
@@ -558,10 +623,24 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     g_line_snap_v = (int16_t)base_speed;
 #endif
 
+    turn = Line_EntryTurn(s, now, count, error);
     if (now - start_ms >= LC_RUN_TIMEOUT_MS)
         state = LC_GIVEUP;
     else if (count == LINE_SENSOR_NUM)
         state = Line_Black(now, left, right);
+    else if (guiding)
+    {
+        /* Run the existing white timer without letting a second turn take over. */
+        state = count ? LC_NORMAL : Line_Lost(now, left, right);
+        if (count)
+        {
+            last_count = count;
+            last_error = error;
+        }
+        last_turn = turn;
+        *left = base_speed + turn;
+        *right = base_speed - turn;
+    }
     else if (count == 0)
         state = Line_Lost(now, left, right);
     else
@@ -570,13 +649,18 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
         state = LC_NORMAL;
     }
 
+    if (state == LC_GIVEUP || state == LC_FINISH)
+    {
+        guiding = 0;
+        *left = *right = 0;
+    }
     if (state == LC_GIVEUP && last_count && now - start_ms < LC_RUN_TIMEOUT_MS)
         stop_white_ms = now - action_ms;
 
     /* 只要五路中有一路压黑，下次全白就从头计时。 */
     /* pivot_active survives until the first frame back on the line.
        Only a confirmed corner can arm the brake, never an EDGE search. */
-    if (state == LC_FINISH || state == LC_GIVEUP || branch || in_ring ||
+    if (state == LC_FINISH || state == LC_GIVEUP || guiding || branch || in_ring ||
         count >= 3 || (pivot_active && !count))
         brake_pending = brake_active = 0;
     else if (pivot_active && action == PIVOT)

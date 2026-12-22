@@ -22,6 +22,7 @@
 /* 按图上从起点向下发车。分叉时 1 选右支，-1 选左支，0 关闭选支。 */
 #define LC_RING_DIR            1
 #define LC_FORK_TICKS          2    /* 连续几拍看到两条分开的黑线才选支 */
+#define LC_RING_GUIDE_MS     180U   /* Maximum entry steering time */
 #define LC_RING_MIN_MM      1400    /* 进入后至少走这么远才识别出口 */
 #define LC_RING_MAX_MM      4500    /* 错过出口后解除绕环状态 */
 

@@ -402,7 +402,11 @@ int main(void)
         }
         else if (key == 3)                       /* 按键3：进入选中的拓展项 */
         {
-          if (ext_cursor == 0) sys_state = MENU_PARAM;   /* Param Setting */
+          if (ext_cursor == 0)
+          {
+            g_speed_edit = g_car_speed;
+            sys_state = MENU_PARAM;
+          }   /* Param Setting */
           else
           {
             Motor_Stop();
@@ -530,20 +534,22 @@ int main(void)
          * 参数界面会同时显示 Set / Run 两个值，不会出现"看着 60 却只跑 40"的黑箱。 */
         if (key == 1)                           /* 按键1：+5，上限 100 */
         {
-          if (g_car_speed >= 95) g_car_speed = 100;
-          else                   g_car_speed += 5;
+          if (g_speed_edit >= 95) g_speed_edit = 100;
+          else                   g_speed_edit += 5;
           Refresh_Display();
         }
         else if (key == 2)                      /* 按键2：-5，下限 0 */
         {
-          if (g_car_speed <= 5) g_car_speed = 0;
-          else                  g_car_speed -= 5;
+          if (g_speed_edit <= 5) g_speed_edit = 0;
+          else                  g_speed_edit -= 5;
           Refresh_Display();
         }
         else if (key == 3)                      /* 按键3：写入 Flash */
         {
-          if (Param_Save())
+          if (Param_Save(g_speed_edit))
           {
+            g_car_speed = g_speed_edit;
+            Refresh_Display();
             OLED_ShowString(0, 5, "Saved!         ");
             param_msg_tick = HAL_GetTick();
             printf("PARAM SAVE: %d\r\n", g_car_speed);
@@ -556,6 +562,7 @@ int main(void)
         }
         else if (key == 4)                      /* 按键4：返回拓展菜单 */
         {
+          g_speed_edit = g_car_speed;
           sys_state = MENU_EXT;
           Refresh_Display();
         }

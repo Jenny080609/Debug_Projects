@@ -2,6 +2,7 @@
 #include "oled.h"
 #include "led.h"
 #include "motor.h"
+#include "param.h"
 #include "uart.h"   /* BT_GetState / BT_StateName / BT_LastCmd：蓝牙页状态显示 */
 #include "line.h"   /* Line_RunSpeed：参数页显示巡线实跑速度 */
 
@@ -195,11 +196,10 @@ void Refresh_Display(void)
 
         /* 参数设置界面：显示当前基础速度 + 按键说明 */
         OLED_ShowString(0, 0, "==== PARAM ====");
-        if ((int)g_car_speed == Line_RunSpeed())
-            sprintf(buf, "Speed: %d     ", g_car_speed);
-        else
-            sprintf(buf, "Set:%d Run:%d ", g_car_speed, Line_RunSpeed());
-        OLED_ShowString(0, 2, buf);
+        sprintf(buf, "Set:%3d Run:%3d", g_car_speed, Line_RunSpeed());
+        OLED_ShowString(0, 1, buf);
+        sprintf(buf, "Edit:%3d %c", g_speed_edit, g_speed_edit == g_car_speed ? ' ' : '*');
+        OLED_ShowString(0, 3, buf);
         OLED_ShowString(0, 4, "1:+5   2:-5");
         OLED_ShowString(0, 6, "3:Save 4:Back");
     }

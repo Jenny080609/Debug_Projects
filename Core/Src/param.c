@@ -9,11 +9,13 @@
  * 注意 F1 的 FLASH_EraseInitTypeDef 成员是 TypeErase/Banks/PageAddress/NbPages，
  * 与 F4 的写法不同，写错会擦错页或直接失败。
  */
-uint8_t Param_Save(void)
+uint8_t g_speed_edit;
+
+uint8_t Param_Save(uint8_t speed)
 {
     FLASH_EraseInitTypeDef erase;
     uint32_t page_error = 0;
-    uint16_t value      = (uint16_t)g_car_speed;
+    uint16_t value      = (uint16_t)speed;
     uint8_t  ok         = 0;
 
     /* 值没变就不用擦写：Flash 每页擦写寿命有限，
@@ -21,7 +23,7 @@ uint8_t Param_Save(void)
     if (*(volatile uint16_t *)PARAM_FLASH_ADDR == value)
         return 1;
 
-    HAL_FLASH_Unlock();
+    if (HAL_FLASH_Unlock() != HAL_OK) return 0;
 
     erase.TypeErase   = FLASH_TYPEERASE_PAGES;
     erase.Banks       = FLASH_BANK_1;

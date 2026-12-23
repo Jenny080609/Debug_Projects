@@ -22,4 +22,4 @@ menu_test/app.o: ..\Core\Src\app.c ..\Core\Inc\app.h ..\Core\Inc\main.h \
   ..\Drivers\STM32F1xx_HAL_Driver\Inc\stm32f1xx_hal_tim_ex.h \
   ..\Drivers\STM32F1xx_HAL_Driver\Inc\stm32f1xx_hal_uart.h \
   ..\Core\Inc\oled.h ..\Core\Inc\led.h ..\Core\Inc\motor.h \
-  ..\Core\Inc\uart.h ..\Core\Inc\line.h
+  ..\Core\Inc\param.h ..\Core\Inc\uart.h ..\Core\Inc\line.h

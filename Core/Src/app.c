@@ -101,14 +101,7 @@ void Refresh_BT_Status(void)
     sprintf(line, "St : %-5s ", BT_StateName(st));
     OLED_ShowString(0, 3, line);
 
-    /* 显示"真在跑的速度"，不是参数页里那个设定值。
-     * 参数页可以设到 100，但巡线上限 LC_SPEED_CAP=50、遥控还有下限，
-     * 显示 100 而车按 50 跑，考官一对就穿帮。
-     * 设定值和实跑值不一样时，把设定值标在括号里，两个都交代清楚。 */
-    if ((int)g_car_speed == BT_GetSpeed())
-        sprintf(line, "Spd: %d        ", BT_GetSpeed());
-    else
-        sprintf(line, "Spd:%d(set%d)", BT_GetSpeed(), g_car_speed);
+    sprintf(line, "BT Spd: %d      ", BT_GetSpeed());
     OLED_ShowString(0, 4, line);
 
     /* 第 5 页：实际下发的 PWM 占空比 + 串口错误数。
@@ -214,7 +207,7 @@ void Refresh_Display(void)
     {
         /* 蓝牙控制界面：固定提示 + 实时状态（状态由 Refresh_BT_Status 刷） */
         OLED_ShowString(0, 0, "==== BT ====");
-        OLED_ShowString(0, 6, "F/B/L/R/S  Q:Ask");
+        OLED_ShowString(0, 6, "F B L R G I S Q");
         OLED_ShowString(0, 7, "4:Back");
         Refresh_BT_Status();          /* 立即显示当前状态 */
     }

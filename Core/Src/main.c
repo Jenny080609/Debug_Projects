@@ -405,13 +405,18 @@ int main(void)
           if (ext_cursor == 0) sys_state = MENU_PARAM;   /* Param Setting */
           else
           {
-            /* 进蓝牙控制前先确保电机停转，并关掉起步助推：
-             * 遥控是手点一下就走，不需要顶穿静摩擦；而助推那 60ms 的
-             * 100% 占空比在 12V 供电下是整车最大的一次电流冲击，
-             * 容易把 5V 逻辑拉塌 —— 表现就是"一按前进就复位回主菜单"。 */
-            g_motor_kick_enable = 0;
-            BT_Reset();                                /* 清掉进页前残留的半行命令 */
-            sys_state = MENU_BT;                       /* BT Control    */
+            Motor_Stop();
+            if (UART_SetBaud(UART_BAUD_BT))
+            {
+              BT_Reset();
+              sys_state = MENU_BT;
+            }
+            else
+            {
+              (void)UART_SetBaud(UART_BAUD_LINE);
+              OLED_ShowString(0, 5, "BT UART ERROR");
+              HAL_Delay(500);
+            }
           }
           Refresh_Display();
         }
@@ -560,7 +565,12 @@ int main(void)
         /* ---------- 蓝牙控制：按键只负责退出，动作全部来自串口 ---------- */
         if (key == 4)
         {
-          BT_Stop();                 /* 必须先停：否则车会带着速度跑出去撞墙 */
+          BT_Stop();
+          if (!UART_SetBaud(UART_BAUD_LINE))
+          {
+            OLED_ShowString(0, 5, "UART ERROR");
+            HAL_Delay(500);
+          }
           sys_state = MENU_EXT;
           Refresh_Display();
         }
@@ -891,12 +901,6 @@ static void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  /* 串口波特率：HC-06 蓝牙被锁死在 9600，比赛和蓝牙调试必须用 9600。
-   * 但 9600 下逐拍 CSV（1024 行）要导 30 秒，单变量调参的循环会慢到没法忍。
-   * 现在用 USB-TTL 直连（拔掉蓝牙）调参，115200 下同样约 3 秒。
-   * 要恢复蓝牙遥控（HC-06）时，这里必须改回 9600。
-   * !! 改这里的同时，串口助手也要改成一模一样的波特率 !! */
-#define UART_BAUD_LINE   115200   /* 调参直连；蓝牙遥控时改回 9600 */
   huart1.Init.BaudRate = UART_BAUD_LINE;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;

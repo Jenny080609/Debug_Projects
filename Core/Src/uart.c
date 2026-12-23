@@ -30,13 +30,26 @@ static uint8_t           rx_byte;               /* 中断接收用的单字节�
 static volatile uint32_t rx_last_tick = 0;      /* 最后一个字节到达的时刻 */
 
 /* 蓝牙指令解析（定义在本文件末尾，UART_Task 里要用，先声明） */
-static void BT_HandleLine(const char *cmd);
+/* Single BT mailbox: a pending stop cannot be displaced by key repeats. */
+static volatile uint8_t bt_pending, bt_query, bt_port;
+static volatile uint32_t bt_received;
+
+static void BT_Queue(char c)
+{
+    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    if (c == 'Q') bt_query = 1;
+    else if (c && strchr("FBLRGIS", c) && bt_pending != 'S')
+    {
+        bt_received = HAL_GetTick();
+        bt_pending = c;
+    }
+}
 
 /* ==================================================================
  * 启动第一次接收中断
  * 之后每收到一个字节，HAL 会自动进入 HAL_UART_RxCpltCallback
  * ================================================================== */
-void UART_Start(void)
+uint8_t UART_Start(void)
 {
     rx_q_head  = 0;
     rx_q_tail  = 0;
@@ -47,16 +60,49 @@ void UART_Start(void)
 
     if (HAL_UART_Receive_IT(&huart1, &rx_byte, 1) != HAL_OK)
     {
-        g_uart_err_cnt++;      /* 挂接收失败：留证据，ErrorCallback 还会兜一次 */
+        g_uart_err_cnt++;
+        return 0;
     }
+    return 1;
 }
 
-/* 把中断里拼好的一行推进队列（只在中断里调用） */
+/* Main loop only. Preserve the USART pins and discard the previous protocol. */
+uint8_t UART_SetBaud(uint32_t baud)
+{
+    uint32_t start = HAL_GetTick();
+    uint8_t ok = 0;
+    while (!__HAL_UART_GET_FLAG(&huart1, UART_FLAG_TC))
+        if (HAL_GetTick() - start >= 20U) break;
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    bt_port = bt_pending = bt_query = 0;
+    if (HAL_UART_AbortReceive(&huart1) == HAL_OK)
+    {
+        huart1.Init.BaudRate = baud;
+        if (HAL_UART_Init(&huart1) == HAL_OK)
+        {
+            __HAL_UART_CLEAR_OREFLAG(&huart1);
+            HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
+            bt_port = (baud == UART_BAUD_BT);
+            ok = UART_Start();
+        }
+    }
+    if (!ok) { bt_port = 0; g_uart_err_cnt++; }
+    HAL_NVIC_EnableIRQ(USART1_IRQn);
+    return ok;
+}
+
 static void uart_end_line(void)
 {
     uint8_t next;
 
     if (rx_len == 0) return;
+    if (bt_port)
+    {
+        if (rx_len == 1) BT_Queue(rx_work[0]);
+        else BT_Queue('S');
+        rx_len = 0;
+        return;
+    }
 
     next = (uint8_t)((rx_q_head + 1U) % RX_Q_LEN);
 
@@ -123,7 +169,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         g_uart_err_cnt++;                        /* 留证据：什么时候丢的帧 */
 
         __HAL_UART_CLEAR_OREFLAG(&huart1);
-        __HAL_UART_CLEAR_NEFLAG(&huart1);
+        if (bt_port) BT_Queue('S');
         __HAL_UART_CLEAR_FEFLAG(&huart1);
         rx_len = 0;                              /* 丢弃这半行残数据 */
 
@@ -149,6 +195,16 @@ void UART_Task(void)
     uint8_t have   = 0;
     uint8_t budget = 4;        /* 一次最多处理 4 条，防止排长队时占死主循环 */
     int     value;
+
+    if (sys_state == MENU_BT)
+    {
+        /* Bare single letters are also accepted after a short idle gap. */
+        __disable_irq();
+        if (bt_port && rx_len && HAL_GetTick() - rx_last_tick >= 25U)
+            uart_end_line();
+        __enable_irq();
+        return;
+    }
 
     do
     {
@@ -191,12 +247,6 @@ void UART_Task(void)
         {
             printf("%d\r\n", var_a);
         }
-        /* 3. 其余一律交给蓝牙遥控解析（内部会判断当前是否在 BT 菜单） */
-        else
-        {
-            BT_HandleLine(cmd);
-        }
-
     } while (--budget > 0);
 }
 
@@ -209,31 +259,9 @@ void UART_Task(void)
  *  3) 离开菜单立即停 —— 按 4 退出时不停电机，车会带着速度跑到撞墙
  * ================================================================== */
 static BT_State_t s_bt_state = BT_STOP;   /* 当前运动状态   */
-static char       s_bt_cmd   = 0;         /* 最近一条指令   */
-
-/* ---- 遥控起步助推 ----
- * 为什么需要：完全不助推时，低占空比顶不穿静摩擦，现场就是
- * "串口回 BT: FWD、车不动"。但 motor.c 的全局 kick 是 100%/60ms，
- * 12V 下这一下电流冲击会把 5V 逻辑拉塌（进 BT 页时已经关掉），而且它只在
- * Motor_Set 被再次调用时才结束 —— 遥控一条命令只下发一次，会一直卡在 100%。
- * 所以这里做一个温和版本，并由 BT_Task 精确收尾：
- *   起步 BT_KICK_MS 内用 BT_KICK_PEAK，之后落回 BT_Speed()。
- */
-#define BT_KICK_MS      100
-#define BT_KICK_PEAK     70
-#define BT_MIN_SPEED     35   /* 遥控最低速度：设定值 0 会被兜到这里。
-                               * 太低的话弧形转弯的内侧轮会被电机死区吃掉，
-                               * 车看起来不是"在转"而是"歪着走" */
-
-static int      s_bt_out       = 0;   /* 当前实际下发的速度幅值 */
-static uint32_t s_bt_kick_tick = 0;   /* 0 = 不在起步助推期     */
-static uint32_t s_bt_note_tick = 0;   /* "not in BT menu" 回执限频 */
-
-/* 最后一条**有效指令**的时刻（不是"最后一个字节"的时刻）。
- * 这是修掉"心跳续命"的关键：App 的心跳包、模块连接时吐的状态串，
- * 都会刷新 rx_last_tick；如果拿它判超时，手指已经松开车却一直跑。
- * 现在只有真正被识别并执行了的指令才给超时续期。 */
-static volatile uint32_t s_bt_cmd_tick = 0;
+static char       s_bt_cmd   = 0;
+static int s_bt_out;
+static uint32_t s_bt_kick_tick, s_bt_cmd_tick;
 
 BT_State_t BT_GetState(void)   { return s_bt_state; }
 char       BT_LastCmd(void)    { return s_bt_cmd;   }
@@ -247,37 +275,22 @@ const char *BT_StateName(BT_State_t st)
         case BT_BACK:  return "BACK";
         case BT_LEFT:  return "LEFT";
         case BT_RIGHT: return "RIGHT";
+        case BT_ARC_LEFT:  return "ARC-L";
+        case BT_ARC_RIGHT: return "ARC-R";
         default:       return "STOP";
     }
 }
 
-/* 遥控速度：夹在 [BT_MIN_SPEED, LC_SPEED_CAP]。
- * 下限不是为了"越不过电机死区"—— MOTOR_LINEARIZE=1 时任何非零指令
- * 都会被映射到 >= MOTOR_MIN_DRIVE，死区在线性化里已经补偿掉了。
- * 真正的理由有两条：v 太低时弧形转弯的内侧轮会被死区吃掉、车看着像"歪着走"；
- * 而且助推结束落到 40% 占空比时，重载车容易再次停住。 */
-static int BT_Speed(void)
+static int BT_IsSpin(BT_State_t st)
 {
-    int v = (int)g_car_speed;
-
-    if (v > LC_SPEED_CAP) v = LC_SPEED_CAP;
-    if (v < BT_MIN_SPEED) v = BT_MIN_SPEED;
-    return v;
+    return st == BT_LEFT || st == BT_RIGHT;
 }
 
-/* 对外暴露实际遥控速度：OLED 要显示"真在跑的值"，
- * 而不是参数页里那个可能被 LC_SPEED_CAP 夹过的设定值。 */
 int BT_GetSpeed(void)
 {
-    return BT_Speed();
+    return BT_IsSpin(s_bt_state) ? BT_SPIN_SPEED : BT_DRIVE_SPEED;
 }
 
-/* 按"状态 + 速度幅值"下发左右轮。
- * 抽出来是因为起步助推和正常行驶必须共用同一套映射。
- *
- * 转弯走弧形：两轮都正转，只把内侧降速，车边走边转，不会原地打圈。
- * 内侧取 v/3 —— 想更急就改成 v/2，想更平缓就 v/4；
- * 再小就会被电机死区（MOTOR_MIN_DRIVE=25）吃掉，看起来像单轮拖着走。 */
 static void BT_Output(BT_State_t st, int v)
 {
     int inner = v / 3;         /* 转弯内侧轮降速 */
@@ -286,22 +299,22 @@ static void BT_Output(BT_State_t st, int v)
     {
         case BT_FWD:   Motor_Set( v,  v);      break;
         case BT_BACK:  Motor_Set(-v, -v);      break;
-        case BT_LEFT:  Motor_Set(inner,  v);   break;   /* 左轮慢、右轮快 -> 向左弧线 */
-        case BT_RIGHT: Motor_Set( v, inner);   break;   /* 左轮快、右轮慢 -> 向右弧线 */
+        case BT_LEFT:      Motor_Set(-v, v);     break;
+        case BT_RIGHT:     Motor_Set(v, -v);     break;
+        case BT_ARC_LEFT:  Motor_Set(inner, v);  break;
+        case BT_ARC_RIGHT: Motor_Set(v, inner);  break;
         default:       Motor_Stop();           break;
     }
 }
 
-/* 把某个状态真正落到电机上：只有"从静止起步"才给助推，
- * BT_Task 到点后落回目标速度。
- * 必须只在 STOP -> 运动 时助推：App 会持续重发同一条指令，
- * 每条都重启助推会让车速在 70 和目标速度之间以 ~5Hz 来回跳。 */
+/* Only boost a forward, reverse or arc start. Short spins need fine control. */
 static void BT_Apply(BT_State_t st)
 {
-    int     v         = BT_Speed();
+    int v;
     uint8_t from_stop = (s_bt_state == BT_STOP);
 
     s_bt_state = st;
+    v = BT_GetSpeed();
 
     if (st == BT_STOP)
     {
@@ -311,7 +324,7 @@ static void BT_Apply(BT_State_t st)
         return;
     }
 
-    if (from_stop)
+    if (from_stop && !BT_IsSpin(st))
     {
         s_bt_out       = (v > BT_KICK_PEAK) ? v : BT_KICK_PEAK;
         s_bt_kick_tick = HAL_GetTick();
@@ -340,6 +353,7 @@ void BT_Stop(void)
 void BT_Reset(void)
 {
     __disable_irq();
+    bt_pending = bt_query = 0;
     rx_q_head = rx_q_tail;          /* 丢弃队列里所有待处理行 */
     rx_len    = 0;                  /* 丢弃半行 */
     rx_flag   = 0;
@@ -354,127 +368,62 @@ void BT_Reset(void)
     s_bt_cmd_tick  = HAL_GetTick();  /* 从"现在"开始计时，不会一进页就判超时 */
 }
 
-/* 解析一行指令。
- *
- * 规则（两道闸门，都收紧过）：
- *   1) 整行只取字母，转大写，丢掉标点空白 —— 兼容 "F"、"$F#"、"#F#"
- *   2) 整行字母必须**全相同**，否则整行丢弃
- *
- * 第二条同时解决两个事故：
- *   反的：原来允许 1~2 个字母，于是 "BT" 这种两字母串会被当成 B（后退），
- *         "BLUETOOTH CONNECTED" 只要截到 2 个字母也能触发，演示时手滑就冲出去。
- *   正的：手指按住持续重发时，蓝牙透传会把多条粘成 "FFFFF"，原来按
- *         n>2 整行丢弃，结果车不动 —— 现在全相同就认，重发照样生效。
- */
-static void BT_HandleLine(const char *cmd)
-{
-    char    letters[16];
-    char    c;
-    uint8_t n = 0;
-    uint8_t i;
-    const char *p;
-
-    /* "GET ..." 是查询类命令，绝不能当动作执行。
-     * 否则发一个 "GET S" 想查状态，里面的 S 会把车停下来。 */
-    if (strncmp(cmd, "GET", 3) == 0) return;
-
-    /* 只收字母，转大写 */
-    for (p = cmd; *p != '\0' && n < (sizeof(letters) - 1U); ++p)
-    {
-        char ch = *p;
-
-        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
-        if (ch >= 'A' && ch <= 'Z') letters[n++] = ch;
-    }
-    letters[n] = '\0';
-
-    if (n == 0) return;                 /* 空行 */
-
-    /* 混合字母 = 模块状态串 / 误发，整行丢弃 */
-    for (i = 1; i < n; i++)
-    {
-        if (letters[i] != letters[0]) return;
-    }
-
-    c = letters[0];
-    if (strchr("FBLRSQ", c) == NULL) return;   /* 不是指令字母 */
-
-    if (sys_state != MENU_BT)
-    {
-        /* 指令合法，只是人不在蓝牙页。
-         * 回这一句，能把"串口根本没收到"和"收到了但菜单不对"分开。
-         * 必须限频：否则手机 App 在巡线时持续发命令，每条都要 printf
-         * 约 1.6ms，会直接打进 10ms 控制节拍。 */
-        if ((HAL_GetTick() - s_bt_note_tick) >= 500)
-        {
-            s_bt_note_tick = HAL_GetTick();
-            printf("BT: not in BT menu\r\n");
-        }
-        return;
-    }
-
-    switch (c)
-    {
-        case 'F': BT_Apply(BT_FWD);   break;
-        case 'B': BT_Apply(BT_BACK);  break;
-        case 'L': BT_Apply(BT_LEFT);  break;
-        case 'R': BT_Apply(BT_RIGHT); break;
-        case 'S': BT_Apply(BT_STOP);  break;
-        case 'Q':                       /* 查询：不改动作、不改 Cmd，只回报 */
-            printf("BT: %s spd=%d out=%d\r\n",
-                   BT_StateName(s_bt_state), BT_Speed(), s_bt_out);
-            return;
-        default:  return;
-    }
-
-    s_bt_cmd      = c;
-    s_bt_cmd_tick = HAL_GetTick();     /* 只有真正执行了动作才给超时续期 */
-
-    /* 这一行就是评分表里"上位机显示当前运动状态"那 3 分 */
-    printf("BT: %s\r\n", BT_StateName(s_bt_state));
-}
-
-/* 主循环调用：超时保护 + 离开菜单时确保停车 */
+/* A query never extends the motion deadline. */
 void BT_Task(void)
 {
-    /* 不在蓝牙菜单：只要残留着动作就停一次（之后状态是 STOP，不再重复调用） */
+    uint8_t cmd, query;
+    uint32_t received, now, last_rx;
+    BT_State_t next = BT_STOP;
     if (sys_state != MENU_BT)
     {
         if (s_bt_state != BT_STOP) BT_Stop();
         return;
     }
 
-    /* 起步助推到点：落回目标速度。
-     * 必须在这里收尾 —— 遥控一条命令只下发一次，不像巡线每 10ms 重发。 */
-    if (s_bt_state != BT_STOP && s_bt_kick_tick != 0 &&
-        (HAL_GetTick() - s_bt_kick_tick) >= BT_KICK_MS)
+    __disable_irq();
+    cmd = bt_pending;
+    query = bt_query;
+    received = bt_received;
+    last_rx = rx_last_tick;
+    bt_pending = bt_query = 0;
+    __enable_irq();
+
+    now = HAL_GetTick();
+    if (cmd && now - received >= BT_TIMEOUT_MS) cmd = 'S';
+    if (cmd)
+    {
+        switch (cmd)
+        {
+            case 'F': next = BT_FWD; break;
+            case 'B': next = BT_BACK; break;
+            case 'L': next = BT_LEFT; break;
+            case 'R': next = BT_RIGHT; break;
+            case 'G': next = BT_ARC_LEFT; break;
+            case 'I': next = BT_ARC_RIGHT; break;
+            default:  next = BT_STOP; break;
+        }
+        s_bt_cmd = cmd;
+        s_bt_cmd_tick = received;
+        if (next != s_bt_state || next == BT_STOP) BT_Apply(next);
+    }
+
+    if (s_bt_state != BT_STOP &&
+        (now - s_bt_cmd_tick >= BT_TIMEOUT_MS ||
+         now - last_rx >= BT_LINK_TIMEOUT_MS))
+    {
+        BT_Apply(BT_STOP);
+        s_bt_cmd = 'S';
+        printf("BT: STOP (timeout)\r\n");
+        return;
+    }
+    if (s_bt_out > BT_DRIVE_SPEED && HAL_GetTick() - s_bt_kick_tick >= BT_KICK_MS)
     {
         s_bt_kick_tick = 0;
-        s_bt_out       = BT_Speed();
+        s_bt_out = BT_GetSpeed();
         BT_Output(s_bt_state, s_bt_out);
     }
-
-#if BT_LINK_TIMEOUT_MS > 0
-    /* 链路看门狗（锁存模式下的断连保护）。
-     * 用"最后一个字节"而不是"最后一条有效指令"：锁存时指令只来一次，
-     * 拿指令计时会让车必然在 N 秒后自己停 —— 那就回到"只走一段"了。 */
-    if (s_bt_state != BT_STOP &&
-        (HAL_GetTick() - rx_last_tick) >= BT_LINK_TIMEOUT_MS)
-    {
-        BT_Apply(BT_STOP);
-        printf("BT: STOP (link lost)\r\n");
-    }
-#endif
-
-#if BT_TIMEOUT_MS > 0
-    /* 只看"最后一条有效指令"的时刻。
-     * 用 rx_last_tick 的话，App 心跳、模块状态串都会续命，
-     * "手指松开车还在跑"这个最危险的情况反而永远不触发超时。 */
-    if (s_bt_state != BT_STOP &&
-        (HAL_GetTick() - s_bt_cmd_tick) >= BT_TIMEOUT_MS)
-    {
-        BT_Apply(BT_STOP);
-        printf("BT: STOP (cmd timeout)\r\n");
-    }
-#endif
+    if (query)
+        printf("BT: %s spd=%d out=%d\r\n", BT_StateName(s_bt_state), BT_GetSpeed(), s_bt_out);
+    else if (cmd)
+        printf("BT: %s\r\n", BT_StateName(s_bt_state));
 }

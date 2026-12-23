@@ -21,60 +21,34 @@ extern volatile uint8_t uart_refresh_flag;      /* 1 = var_a 被修改，需刷�
  * 排查"蓝牙用着用着突然不响应"时，看这个数就知道是不是硬件层在丢帧。 */
 extern volatile uint32_t g_uart_err_cnt;
 
-void UART_Start(void);   /* 启动第一次接收中断（main 里调用一次） */
-void UART_Task(void);    /* 主循环里反复调用：解析命令           */
+#define UART_BAUD_LINE 115200U
+#define UART_BAUD_BT     9600U
+uint8_t UART_Start(void);
+uint8_t UART_SetBaud(uint32_t baud);
+void UART_Task(void);
 
-/* ==================================================================
- * 蓝牙遥控（考核 6.3 遥控小车，10 分）
- * ----------------------------------------------------------------
- * 指令集（单字符，大小写都行；也兼容 "$F#" / "#F#" 这类包裹格式，
- * 以及连续重发粘包后的 "FFFFF" —— 只要整行字母全相同就认）：
- *   F 前进   B 后退   L 左转   R 右转   S 停止   Q 查询当前状态
- * 每执行一条指令，都会通过串口回一行 "BT: FWD"，上位机直接能看到状态。
- *
- * !! 不要发两个不同字母的串（如 "BT" / "FB"）!!
- *   整行字母必须全相同。混合字母一律当成模块吐的状态字符串丢弃，
- *   否则 "BT" 会被当成 B（后退），演示时手滑就出事。
- * ================================================================== */
+/* BT: F/B/L/R/G/I every 100 ms while held; S on release; Q for status. */
 typedef enum {
     BT_STOP = 0,   /* 停止 */
     BT_FWD,        /* 前进 */
     BT_BACK,       /* 后退 */
     BT_LEFT,       /* 左转 */
-    BT_RIGHT       /* 右转 */
+    BT_RIGHT,      /* 右转 */
+    BT_ARC_LEFT,   /* G */
+    BT_ARC_RIGHT   /* I */
 } BT_State_t;
 
-/* 单条指令的有效期：最后一条**有效指令**之后多少毫秒没有新指令就停车。
- *
- * 注意这里计的是"有效指令"，不是"任意字节"！
- * 早期版本用"任何字节到达"当心跳，结果 App 发心跳包、模块吐状态串都会
- * 不断续期，于是"手指松开了、车还在跑"这个最危险的情况永远不触发超时。
- *
- * 取值：
- *   0    -> 锁存：收到 F/B/L/R 后一直保持，直到收到 S 或退出蓝牙页（当前值）。
- *           适合"点一次发送就一直跑"的上位机用法。
- *   400  -> 点一下走 32cm，必须配合 App 持续重发，手感最像"按住才走"
- *   800  -> 点一下走 64cm，容错更好，桌面演示够用
- *   1000 -> 点一下走 80cm，适合 App 一秒才发一次的情况
- * 注意 0 本身没有"断连保护"，断连保护由下面的 BT_LINK_TIMEOUT_MS 负责。 */
-#define BT_TIMEOUT_MS   0
-
-/* 链路看门狗：蓝牙页里超过这么久没收到**任何字节**，就认为链路断了，自动停车。
- *
- * 计时基准是"最后一个字节"，所以 App 心跳、模块状态串都会续命 —— 这是有意的：
- * 锁存模式下不能用"最后一条有效指令"计时，那样点一次 F 之后几秒必停，
- * 又回到"只走一段"。
- *   3000  -> App 每 1~2 秒有任何数据过来就安全（当前值）
- *   10000 -> App 心跳很稀疏时用
- *   0     -> 关闭，退回纯锁存（断连后车会一直跑）
- * 如果你的 App 只在按键时发一次、从不发心跳，这个值要给大（比如 10000），
- * 否则车会在每次点动 3 秒后自己停。 */
-#define BT_LINK_TIMEOUT_MS  3000
+#define BT_TIMEOUT_MS      350U
+#define BT_LINK_TIMEOUT_MS 500U
+#define BT_DRIVE_SPEED      35
+#define BT_SPIN_SPEED       25
+#define BT_KICK_MS          60U
+#define BT_KICK_PEAK        50
 
 void        BT_Task(void);              /* 主循环调用：超时保护 + 离开菜单停车 */
 void        BT_Stop(void);              /* 强制停车并复位状态              */
 void        BT_Reset(void);             /* 进 BT 页时清空缓冲与状态，防进页前残留半行 */
-int         BT_GetSpeed(void);          /* 遥控实际速度（已夹到 [BT_MIN_SPEED,LC_SPEED_CAP]） */
+int         BT_GetSpeed(void);
 int         BT_GetOut(void);            /* 当前实际下发速度（含起步助推，供 OLED 显示） */
 BT_State_t  BT_GetState(void);          /* 当前运动状态                    */
 const char *BT_StateName(BT_State_t st);/* 状态英文名 "FWD"/"STOP"…        */

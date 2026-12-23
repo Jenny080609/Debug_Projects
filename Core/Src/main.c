@@ -96,6 +96,27 @@ volatile uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终�
 volatile uint8_t  line_event       = 0;   /* 中断置位：1=到终点 2=放弃，主循环处理 */
 static volatile char line_pre[LINE_SENSOR_NUM];  /* 全白前最后一次见黑的五路读数 */
 uint32_t line_ui_tick              = 0;   /* 显示计时（只在主循环用） */
+#if LC_TRACE_ENABLE
+#include <string.h>
+typedef struct {
+    LC_TraceRec_t tail[LC_TRACE_DETAIL];
+    uint8_t samples[LC_TRACE_LEN];   /* five sensor bits + three low mode bits */
+    uint8_t high[LC_TRACE_LEN/8];    /* fourth mode bit */
+    uint16_t first_ms;
+} TraceData;
+static TraceData trace;
+static uint8_t legacy;
+static void Trace_Pack(uint32_t index, const LC_TraceRec_t *r)
+{
+    unsigned w = index % LC_TRACE_LEN;
+    uint8_t mask = 1U << (w & 7);
+    if (!index) trace.first_ms = r->t;
+    trace.samples[w] = r->sensors | ((r->mode & 7U) << 5);
+    if (r->mode & 8U) trace.high[w/8] |= mask;
+    else trace.high[w/8] &= ~mask;
+}
+#endif
+
 #if LC_LOG_ENABLE
 static uint32_t line_log_tick      = 0;   /* 运行日志计时 */
 #endif
@@ -129,8 +150,8 @@ void App_LineTickIsr(void)
 #if LC_TRACE_ENABLE
     {
         /* 写在自增之前：第 1 条记录落在下标 0，环形缓冲不留空槽 */
-        uint16_t w = (uint16_t)(g_trace_total % LC_TRACE_LEN);
-        LC_TraceRec_t *r = &g_trace_buf[w];
+        uint16_t w = (uint16_t)(g_trace_total % LC_TRACE_DETAIL);
+        LC_TraceRec_t *r = &trace.tail[w];
 
         r->t     = (uint16_t)(HAL_GetTick() - line_start_tick);
         r->e     = (int8_t)g_line_snap_e;
@@ -147,6 +168,7 @@ void App_LineTickIsr(void)
             if (s[i] == '1') r->sensors |= 1U << i;
         r->mode = Line_TraceMode();
 
+        Trace_Pack(g_trace_total, r);
         g_trace_total++;                       /* 已写条数，兼作环形写指针 */
     }
 #endif
@@ -169,27 +191,23 @@ void App_LineTickIsr(void)
 /* 16 页日志紧靠参数页之前。Keil 链接时使用实际装载区末地址防止覆盖固件。 */
 #define TRACE_ADDR  0x0800BC00U
 #define TRACE_END   0x0800FC00U
-#define TRACE_MAGIC 0xC102U
+#define TRACE_MAGIC 0xC103U
+#define OLD_LEN 1200U
 extern const unsigned char Load$$LR$$LR_IROM1$$Limit[];
 typedef struct {
     uint32_t total;
     uint16_t crc, magic;
-    LC_TraceRec_t data[LC_TRACE_LEN];
+    union { TraceData data; LC_TraceRec_t old[OLD_LEN]; } payload;
 } TraceFlash;
 typedef char TraceFits[(sizeof(TraceFlash) <= TRACE_END - TRACE_ADDR) ? 1 : -1];
 static const TraceFlash *const saved_trace = (const TraceFlash *)TRACE_ADDR;
 static uint8_t trace_saved, trace_failed;
 
-static unsigned Trace_Bytes(uint32_t total)
-{
-    return (total < LC_TRACE_LEN ? total : LC_TRACE_LEN) * sizeof(LC_TraceRec_t);
-}
-
-static uint16_t Trace_Crc(uint32_t total, const LC_TraceRec_t *data)
+static uint16_t Trace_Crc(uint32_t total, const void *data, unsigned bytes)
 {
     const uint8_t *p = (const uint8_t *)data;
     uint16_t crc = 0xffff;
-    for (unsigned i = 0; i < sizeof(total) + Trace_Bytes(total); i++)
+    for (unsigned i = 0; i < sizeof(total) + bytes; i++)
     {
         crc ^= i < sizeof(total) ? (uint8_t)(total >> (8 * i)) : *p++;
         for (int bit = 0; bit < 8; bit++)
@@ -200,12 +218,21 @@ static uint16_t Trace_Crc(uint32_t total, const LC_TraceRec_t *data)
 
 static void Trace_Load(void)
 {
-    if ((uint32_t)Load$$LR$$LR_IROM1$$Limit > TRACE_ADDR ||
-        saved_trace->magic != TRACE_MAGIC || !saved_trace->total) return;
+    if ((uint32_t)Load$$LR$$LR_IROM1$$Limit > TRACE_ADDR) return;
     uint32_t total = saved_trace->total;
-    if (Trace_Crc(total, saved_trace->data) != saved_trace->crc) return;
-    for (unsigned i = 0; i < LC_TRACE_LEN && i < total; i++)
-        g_trace_buf[i] = saved_trace->data[i];
+    if (!total) return;
+    if (saved_trace->magic == 0xC102U)
+    {
+        unsigned bytes = (total < OLD_LEN ? total : OLD_LEN) * sizeof(LC_TraceRec_t);
+        if (Trace_Crc(total, saved_trace->payload.old, bytes) != saved_trace->crc) return;
+        legacy = 1; /* Dump directly from flash until a new run starts. */
+    }
+    else
+    {
+        if (saved_trace->magic != TRACE_MAGIC ||
+            Trace_Crc(total, &saved_trace->payload.data, sizeof(trace)) != saved_trace->crc) return;
+        trace = saved_trace->payload.data;
+    }
     g_trace_total = total;
     trace_saved = 1;
 }
@@ -225,7 +252,7 @@ static uint8_t Trace_Write(uint32_t addr, const void *src, unsigned bytes)
 static uint8_t Trace_Save(void)
 {
     uint32_t total = g_trace_total, page_error;
-    uint16_t crc = Trace_Crc(total, g_trace_buf), magic = TRACE_MAGIC;
+    uint16_t crc = Trace_Crc(total, &trace, sizeof(trace)), magic = TRACE_MAGIC;
     FLASH_EraseInitTypeDef erase = {0};
     if (!total || line_running || (uint32_t)Load$$LR$$LR_IROM1$$Limit > TRACE_ADDR)
         return 0;
@@ -236,7 +263,7 @@ static uint8_t Trace_Save(void)
     if (HAL_FLASH_Unlock() != HAL_OK) return 0;
     /* 最后写有效标记，避免把中途断电的记录当作完整数据。 */
     uint8_t ok = HAL_FLASHEx_Erase(&erase, &page_error) == HAL_OK &&
-        Trace_Write((uint32_t)saved_trace->data, g_trace_buf, Trace_Bytes(total)) &&
+        Trace_Write((uint32_t)&saved_trace->payload.data, &trace, sizeof(trace)) &&
         Trace_Write(TRACE_ADDR, &total, sizeof(total)) &&
         Trace_Write((uint32_t)&saved_trace->crc, &crc, sizeof(crc)) &&
         Trace_Write((uint32_t)&saved_trace->magic, &magic, sizeof(magic));
@@ -248,28 +275,41 @@ static uint8_t Trace_Save(void)
 static void Trace_Dump(void)
 {
     uint32_t total = g_trace_total;
-    uint16_t n     = (total < LC_TRACE_LEN) ? (uint16_t)total : LC_TRACE_LEN;
-    /* total = 已写条数。没绕圈时数据在 0..total-1；绕圈后最老的一条在
-     * total % LEN。第一版这里写成 +1，因为写指针是"先自增再取模"，
-     * 现在自增挪到了写之后，起点就是纯取模。 */
-    uint16_t start = (total <= LC_TRACE_LEN) ? 0U : (uint16_t)(total % LC_TRACE_LEN);
-    uint16_t i;
-
-    printf("TRACE n=%u total=%lu\r\n", (unsigned)n, (unsigned long)total);
+    unsigned capacity = legacy ? OLD_LEN : LC_TRACE_LEN;
+    unsigned n = total < capacity ? total : capacity;
+    printf("TRACE n=%u total=%lu\r\n", n, (unsigned long)total);
     printf("t,e,steer,p,d,v,l,r,cnt,state,S,mode\r\n");
-
-    for (i = 0; i < n; i++)
+    for (unsigned i = 0; i < n; i++)
     {
-        const LC_TraceRec_t *r = &g_trace_buf[(uint16_t)((start + i) % LC_TRACE_LEN)];
+        uint32_t index = total - n + i;
+        unsigned w = index % LC_TRACE_LEN;
+        const LC_TraceRec_t *r = legacy ? &saved_trace->payload.old[index % OLD_LEN] :
+                                         &trace.tail[index % LC_TRACE_DETAIL];
+        unsigned bits = legacy ? r->sensors : trace.samples[w] & 31U;
         char sensors[LINE_SENSOR_NUM + 1];
+        unsigned cnt = 0;
         for (int j = 0; j < LINE_SENSOR_NUM; j++)
-            sensors[j] = (r->sensors & (1U << j)) ? '1' : '0';
+        {
+            sensors[j] = (bits & (1U << j)) ? '1' : '0';
+            if (sensors[j] == '0') cnt++;
+        }
         sensors[LINE_SENSOR_NUM] = '\0';
-        printf("%u,%d,%d,%d,%d,%d,%d,%d,%u,%u,%s,%u\r\n",
-               (unsigned)r->t, (int)r->e, (r->l - r->r) / 2,
-               (int)r->p, (int)r->d, (int)r->v, (int)r->l, (int)r->r,
-               (unsigned)r->cnt, (unsigned)r->state,
-               sensors, (unsigned)r->mode);
+        uint32_t t = legacy ? LC_TICK_MS : trace.first_ms;
+        t += index * LC_TICK_MS;
+        if (!legacy && total - index > LC_TRACE_DETAIL)
+        {
+            unsigned mode = (trace.samples[w] >> 5) | (((trace.high[w/8] >> (w&7)) & 1U) << 3);
+            /* Missing fields stay empty, never fabricate zero motor commands. */
+            printf("%lu,,,,,,,,%u,,%s,%u\r\n", (unsigned long)t, cnt, sensors, mode);
+        }
+        else
+        {
+            t += (int16_t)(r->t - (uint16_t)t);
+            printf("%lu,%d,%d,%d,%d,%d,%d,%d,%u,%u,%s,%u\r\n",
+                   (unsigned long)t, (int)r->e, (r->l-r->r)/2, (int)r->p, (int)r->d,
+                   (int)r->v, (int)r->l, (int)r->r, (unsigned)r->cnt,
+                   (unsigned)r->state, sensors, (unsigned)r->mode);
+        }
     }
     printf("TRACE END\r\n");
 }
@@ -455,6 +495,7 @@ int main(void)
         {
           Beep_Once();                          /* 先鸣叫（阻塞 100ms），再起跑 */
 #if LC_TRACE_ENABLE
+          memset(&trace, 0, sizeof(trace));
           OLED_ShowString(0, 6, "Recording...    ");
           OLED_ShowString(0, 7, "4:Stop          ");
 #endif
@@ -467,6 +508,7 @@ int main(void)
           Line_ControlReset(line_start_tick);   /* 状态机复位 */
 #if LC_TRACE_ENABLE
           g_trace_total = 0;
+          legacy = 0;
           trace_saved = trace_failed = 0;
 #endif
           line_running     = 1;
@@ -780,10 +822,11 @@ int main(void)
 #if LC_TRACE_ENABLE
             if (g_trace_total)
             {
-              unsigned n = g_trace_total < LC_TRACE_LEN ? (unsigned)g_trace_total : LC_TRACE_LEN;
-              if (trace_saved) sprintf(buf, "Saved:%4u 2:TX  ", n);
+              unsigned cap = legacy ? OLD_LEN : LC_TRACE_LEN;
+              unsigned n = g_trace_total < cap ? (unsigned)g_trace_total : cap;
+              if (trace_saved) sprintf(buf, "Saved:%5u 2:TX", n);
               else if (trace_failed) sprintf(buf, "Fail 3:Redo 2:TX");
-              else sprintf(buf, "%4u 3:Save 2:TX ", n);
+              else sprintf(buf, "%5u 3:Save 2:TX", n);
               OLED_ShowString(0, 6, buf);
             }
             else

@@ -48,7 +48,6 @@ volatile uint8_t g_line_black_evt;
 volatile uint32_t g_line_black_ms;
 
 #if LC_TRACE_ENABLE
-LC_TraceRec_t g_trace_buf[LC_TRACE_LEN];
 volatile uint32_t g_trace_total;
 volatile int8_t g_line_snap_p, g_line_snap_d;
 volatile int16_t g_line_snap_v;

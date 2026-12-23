@@ -91,7 +91,8 @@ extern volatile uint8_t g_line_black_evt;
 extern volatile uint32_t g_line_black_ms;
 
 #if LC_TRACE_ENABLE
-#define LC_TRACE_LEN 1200   /* 10 ms 一条，保留最近 12 秒 */
+#define LC_TRACE_LEN 12008U  /* timeout plus final tick, multiple of 8 */
+#define LC_TRACE_DETAIL 200U
 uint8_t Line_TraceMode(void);
 typedef struct {
     uint16_t t;
@@ -99,7 +100,6 @@ typedef struct {
     uint8_t cnt, state, sensors, mode;
 } LC_TraceRec_t;
 
-extern LC_TraceRec_t g_trace_buf[LC_TRACE_LEN];
 extern volatile uint32_t g_trace_total;
 extern volatile int8_t g_line_snap_p, g_line_snap_d;
 extern volatile int16_t g_line_snap_v;

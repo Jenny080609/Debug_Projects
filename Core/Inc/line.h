@@ -22,8 +22,10 @@
 /* 按图上从起点向下发车。分叉时 1 选右支，-1 选左支，0 关闭选支。 */
 #define LC_RING_DIR            1
 #define LC_FORK_TICKS          2    /* 连续几拍看到两条分开的黑线才选支 */
-#define LC_RING_GUIDE_MS     180U   /* Maximum entry steering time */
-#define LC_RING_MIN_MM      1400    /* 进入后至少走这么远才识别出口 */
+#define LC_RING_ENTER_GUIDE_MS 180U
+#define LC_RING_EXIT_GUIDE_MS  160U
+#define LC_RING_EARLY_MM      1000U /* require extra fork evidence */
+#define LC_RING_MIN_MM        1400U /* normal confirmation threshold */
 #define LC_RING_MAX_MM      4500    /* 错过出口后解除绕环状态 */
 
 /* 无编码器。速度 30 时，每 10 ms 估算前进 3.99 mm。 */

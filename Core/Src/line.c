@@ -67,7 +67,12 @@ static RingState ring_state;
 static int fork_ticks, opposite_ticks;
 /* Pass the return leg, reacquire the main line, then take the next fork. */
 enum { SEEK_RETURN, CHECK_RETURN, PASS_RETURN, SEEK_ENTRY };
-static int fork_phase, main_ticks, return_seen;
+static int fork_phase, main_ticks, return_seen, edge_run, required_hits;
+enum { TRACK_LINE, HOLD_MAIN, SOFT_MAIN };
+#define RETURN_CONFIRM_TICKS 3
+#define RETURN_STRONG_TICKS 5
+#define RETURN_EDGE_TICKS 5
+#define RETURN_EDGE_LIMIT 8
 static uint32_t return_ms, return_mm;
 #define RETURN_PROBE_MS 80U
 #define RETURN_CLEAR_MM 35U
@@ -142,7 +147,7 @@ void Line_ControlReset(uint32_t now)
     ring_state = RING_NONE;
     fork_ticks = 0;
     fork_phase = SEEK_RETURN;
-    main_ticks = return_seen = opposite_ticks = 0;
+    main_ticks = return_seen = edge_run = opposite_ticks = 0;
     fork_mm = guide_start = last_attempt_mm = 0;
     guiding = guide_seen = guide_center = 0;
     action = HOLD;
@@ -167,13 +172,13 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
     uint32_t travel = Line_OdoMm() - fork_mm;
     int side, split;
 
-    if (ring_state == RING_ENTER || ring_state == RING_EXIT) return 0;
+    if (ring_state == RING_ENTER || ring_state == RING_EXIT) return TRACK_LINE;
     if (ring_state == RING_INSIDE && travel > LC_RING_MAX_MM)
     {
         ring_state = RING_NONE;
         fork_ticks = 0;
         last_attempt_mm = Line_OdoMm();
-        return 0;
+        return TRACK_LINE;
     }
 
     side = ring_state == RING_INSIDE ? -LC_RING_DIR : LC_RING_DIR;
@@ -188,69 +193,94 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
     {
         fork_phase = SEEK_RETURN;
         main_ticks = fork_ticks = 0;
-        return 0;
+        return TRACK_LINE;
     }
 
     if (ring_state == RING_NONE)
     {
         uint32_t distance = Line_OdoMm() - return_mm;
         int centered = count == 1 && first == 2;
-        if (fork_phase != SEEK_RETURN && distance > ENTRY_WINDOW_MM)
+        int separated = count == 2 && last - first > 1;
+        int opposite = count == 1 && (first - 2) * side < 0;
+        /* A solid corner or a sustained gap breaks the pair of junctions. */
+        if ((count == 3 && last - first == 2) ||
+            (!count && white_ticks + 1 >= LC_LOST_DEBOUNCE) ||
+            (fork_phase != SEEK_RETURN && distance > ENTRY_WINDOW_MM))
         {
             fork_phase = SEEK_RETURN;
-            main_ticks = fork_ticks = 0;
+            main_ticks = fork_ticks = edge_run = 0;
+            return TRACK_LINE;
         }
         if (fork_phase == SEEK_RETURN)
         {
-            /* Only count a return leg approached on a stable main line. */
-            if (split && (main_ticks >= 3 || first == 2 || last == 2))
+            if (separated)
             {
-                /* On a skewed approach, observe without overriding steering. */
+                /* All six two-mark patterns can start observation. */
                 fork_phase = main_ticks >= 3 ? PASS_RETURN : CHECK_RETURN;
                 return_mm = Line_OdoMm();
                 return_ms = now;
+                required_hits = bend_ticks ? RETURN_STRONG_TICKS : RETURN_CONFIRM_TICKS;
                 return_seen = 1;
-                main_ticks = 0;
+                main_ticks = edge_run = 0;
                 return fork_phase == PASS_RETURN;
             }
             if (!centered) main_ticks = 0;
             else if (main_ticks < 3) main_ticks++;
-            return 0;
+            return TRACK_LINE;
         }
-        if (fork_phase == CHECK_RETURN)
+        if (fork_phase == CHECK_RETURN || fork_phase == PASS_RETURN)
         {
-            /* Center + outer alone can also be a bend. Require the trunk
-               to reappear promptly before counting this as the return leg. */
-            if (!centered) main_ticks = 0;
-            else main_ticks++;
-            if (main_ticks >= 3)
-            {
-                fork_phase = PASS_RETURN;
-                return_seen = LC_FORK_TICKS;
-            }
-            else if (now - return_ms >= RETURN_PROBE_MS)
-                fork_phase = SEEK_RETURN;
-            return 0;
-        }
-        if (fork_phase == PASS_RETURN)
-        {
-            if (split && return_seen < LC_FORK_TICKS) return_seen++;
             if (!centered) main_ticks = 0;
             else if (main_ticks < 3) main_ticks++;
+            if (separated)
+            {
+                if (return_seen < RETURN_STRONG_TICKS) return_seen++;
+            }
+            else if (fork_phase == CHECK_RETURN)
+                return_seen = 0;
+
+            if (fork_phase == CHECK_RETURN)
+            {
+                if (return_seen >= required_hits || main_ticks >= 3)
+                {
+                    fork_phase = PASS_RETURN;
+                    if (main_ticks >= 3) return_seen = LC_FORK_TICKS;
+                }
+                else if (now - return_ms >= RETURN_PROBE_MS)
+                    fork_phase = SEEK_RETURN;
+                return TRACK_LINE;
+            }
             if (return_seen < LC_FORK_TICKS && now - return_ms >= RETURN_PROBE_MS)
+            {
                 fork_phase = SEEK_RETURN;
-            else if (return_seen >= LC_FORK_TICKS && main_ticks >= 3 &&
-                     distance >= RETURN_CLEAR_MM)
+                return TRACK_LINE;
+            }
+            /* A sustained split can clear onto a single off-center line.
+               Require a separate run of single hits, never count split frames twice. */
+            if (opposite && return_seen >= RETURN_STRONG_TICKS)
+            {
+                if (edge_run <= RETURN_EDGE_LIMIT) edge_run++;
+            }
+            else edge_run = 0;
+            if (return_seen >= LC_FORK_TICKS && distance >= RETURN_CLEAR_MM &&
+                (main_ticks >= 3 || edge_run >= RETURN_EDGE_TICKS))
                 fork_phase = SEEK_ENTRY;
-            /* Ignore the outside spur briefly. Never mask white or a black band. */
-            return split || (now - return_ms < RETURN_PROBE_MS && count == 1 &&
-                             (first - 2) * side > 0);
+            if (edge_run && edge_run <= RETURN_EDGE_LIMIT) return SOFT_MAIN;
+            return separated || (now - return_ms < RETURN_PROBE_MS && count == 1 &&
+                                 (first - 2) * side > 0);
         }
+        if (edge_run && opposite && edge_run < RETURN_EDGE_LIMIT)
+        {
+            edge_run++;
+            fork_ticks = 0;
+            return SOFT_MAIN;
+        }
+        edge_run = 0;
     }
     if (!split)
     {
         fork_ticks = 0;
-        return 0;
+        return TRACK_LINE;
     }
     /* Early exits need a persistent split across the center, not just an edge. */
     if (ring_state == RING_INSIDE && travel < LC_RING_MIN_MM)
@@ -258,11 +288,11 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
         if (!center_black)
         {
             fork_ticks = 0;
-            return 0;
+            return TRACK_LINE;
         }
-        if (++fork_ticks < LC_FORK_TICKS + 1) return 0;
+        if (++fork_ticks < LC_FORK_TICKS + 1) return TRACK_LINE;
     }
-    else if (++fork_ticks < LC_FORK_TICKS) return 0;
+    else if (++fork_ticks < LC_FORK_TICKS) return TRACK_LINE;
     fork_ticks = opposite_ticks = 0;
 
     fork_phase = SEEK_RETURN;
@@ -275,7 +305,7 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
     bend_ticks = center_ticks = straight_ticks = exit_ticks = 0;
     edge_brake = soft_edge = pd_ready = 0;
     direction = side;
-    return 0;
+    return TRACK_LINE;
 }
 
 static int Line_GetError(const char *s, int *count, int *first, int *last)
@@ -739,7 +769,9 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     /* 用上一拍两轮平均指令估算前进量，转向时不按直道速度累计。 */
     distance_x100 += (uint32_t)odo_speed * LC_ODO_PER_SPEED / 10U;
     error = Line_GetError(s, &count, &first, &last);
-    if (Line_Branch(now, s[2] == '0', first, last, count)) error = 0;
+    int branch = Line_Branch(now, s[2] == '0', first, last, count);
+    if (branch == HOLD_MAIN) error = 0;
+    else if (branch == SOFT_MAIN) error = Limit(error, -5, 5);
     if (count < LINE_SENSOR_NUM && black_ticks > 0)
     {
         g_line_black_ms = now - black_start_ms;

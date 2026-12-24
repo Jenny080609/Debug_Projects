@@ -790,7 +790,7 @@ int main(void)
           if (!line_running)
           {
 #if LC_TRACE_ENABLE
-            OLED_ShowString(0, 0, "= C1 FLASH 12s =");
+            OLED_ShowString(0, 0, "= C1 FLASH 120s=");
 #else
             OLED_ShowString(0, 0, "=== LINE C1 === ");
 #endif

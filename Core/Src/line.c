@@ -83,6 +83,15 @@ static uint32_t return_ms, return_mm;
 static uint32_t fork_mm, guide_start, last_attempt_mm;
 #define RING_REARM_MM 300U
 static int guiding, guide_seen, guide_center;
+/* Single-sample latch, consumed by the ISR after Line_ControlStep. */
+enum { ENTER_REJECT = 13, EXIT_REJECT = 14, EXIT_ACCEPT = 15 };
+static uint8_t ring_event;
+/* 3 samples including the original neutral sample, once per entry. */
+#define ENTRY_COAST_MS (3U * LC_TICK_MS)
+static uint32_t coast_start;
+static uint8_t coast_used, coast_active;
+static uint8_t exit_seen, exit_near, exit_center;
+static uint32_t exit_mark;
 
 enum { HOLD, GAP, CORNER, EDGE, PIVOT };
 static int action, white_ticks, pivot_active;
@@ -96,6 +105,7 @@ static int straight_sum, straight_count;
 #if LC_TRACE_ENABLE
 uint8_t Line_TraceMode(void)
 {
+    if (ring_event) return ring_event;
     if (fork_phase == CHECK_RETURN) return 12;
     if (fork_phase == PASS_RETURN) return 10;
     if (fork_phase == SEEK_ENTRY) return 11;
@@ -148,6 +158,9 @@ void Line_ControlReset(uint32_t now)
     fork_ticks = 0;
     fork_phase = SEEK_RETURN;
     main_ticks = return_seen = edge_run = opposite_ticks = 0;
+    exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
+    coast_start = 0;
+    ring_event = 0;
     fork_mm = guide_start = last_attempt_mm = 0;
     guiding = guide_seen = guide_center = 0;
     action = HOLD;
@@ -277,6 +290,9 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
         }
         edge_run = 0;
     }
+    /* 01010 is three islands, not a two-way split. */
+    if (count == 3 && center_black && first == 0 && last == 4)
+        split = 0;
     if (!split)
     {
         fork_ticks = 0;
@@ -298,6 +314,7 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
     fork_phase = SEEK_RETURN;
     main_ticks = 0;
     ring_state = ring_state == RING_INSIDE ? RING_EXIT : RING_ENTER;
+    exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
     guiding = 1;
     guide_start = now;
     last_attempt_mm = Line_OdoMm();
@@ -670,6 +687,9 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
 static void Line_EndGuide(int confirmed)
 {
     int entering = ring_state == RING_ENTER;
+    exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
+    if (!confirmed) ring_event = entering ? ENTER_REJECT : EXIT_REJECT;
+    else if (!entering) ring_event = EXIT_ACCEPT;
     if (confirmed)
     {
         ring_state = entering ? RING_INSIDE : RING_NONE;
@@ -700,6 +720,27 @@ static int Line_RingTurn(uint32_t now, int count, int error, int split)
     side = ring_state == RING_ENTER ? LC_RING_DIR : -LC_RING_DIR;
     offset = error * side;
     turn = base_speed - LC_WHEEL_MIN;
+    /* Only bridge a direct far-to-opposite-inner jump during entry.
+       Start before 180 ms only. Equal wheels may bridge the deadline
+       until 200 ms exclusive, never a longer forced turn. */
+    if (ring_state == RING_ENTER && count == 1 && offset == -10 &&
+        LC_RING_DIR != 0 && elapsed < RING_CONFIRM_MS)
+    {
+        if (!coast_used && guiding && elapsed < LC_RING_ENTER_GUIDE_MS &&
+            last_count == 1 && last_error * side == 20 && !white_ticks)
+        {
+            coast_start = now;
+            coast_active = coast_used = 1;
+        }
+        if (coast_active && now - coast_start < ENTRY_COAST_MS &&
+            elapsed < LC_RING_ENTER_GUIDE_MS + 2U * LC_TICK_MS)
+        {
+            guide_seen = guide_center = 0;
+            opposite_ticks = 1;
+            return 0; /* guiding remains true: equal wheel commands */
+        }
+    }
+    coast_active = 0;
     if (elapsed >= (ring_state == RING_ENTER ? LC_RING_ENTER_GUIDE_MS :
                                               LC_RING_EXIT_GUIDE_MS))
         guiding = 0;
@@ -737,6 +778,33 @@ static int Line_RingTurn(uint32_t now, int count, int error, int split)
     }
     else
         guide_center = 0;
+    /* Additional exit-only confirmation. Never infer success from a
+       straight line alone. Preserve the legacy fast confirmation above. */
+    if (ring_state == RING_EXIT && elapsed < RING_CONFIRM_MS)
+    {
+        if (split || !count || count >= 3 || offset <= -10)
+            exit_center = exit_seen = exit_near = 0;
+        else
+        {
+            if (count == 1 && offset >= 10)
+            {
+                exit_seen = 1;
+                exit_mark = now;
+            }
+            if (exit_seen && now - exit_mark > 80U) exit_seen = 0;
+            if (exit_seen && elapsed >= LC_RING_EXIT_GUIDE_MS &&
+                Abs(error) <= LC_GAP_MAX_E)
+            {
+                if (count == 1 && !error) exit_center = 1;
+                if (++exit_near >= 5 && exit_center)
+                {
+                    Line_EndGuide(1);
+                    return 0;
+                }
+            }
+            else exit_center = exit_near = 0;
+        }
+    }
     if (elapsed >= RING_CONFIRM_MS) Line_EndGuide(0);
     return guiding ? side * turn : 0;
 }
@@ -768,6 +836,7 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
 
     /* 用上一拍两轮平均指令估算前进量，转向时不按直道速度累计。 */
     distance_x100 += (uint32_t)odo_speed * LC_ODO_PER_SPEED / 10U;
+    ring_event = 0;
     error = Line_GetError(s, &count, &first, &last);
     int branch = Line_Branch(now, s[2] == '0', first, last, count);
     if (branch == HOLD_MAIN) error = 0;
@@ -814,6 +883,7 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     {
         ring_state = RING_NONE;
         fork_phase = SEEK_RETURN;
+        exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
         guiding = guide_seen = guide_center = fork_ticks = 0;
         *left = *right = 0;
     }

@@ -3,7 +3,7 @@
 <title>Static Call Graph - [Menu_Test\Menu_Test.axf]</title></head>
 <body><HR>
 <H1>Static Call Graph for image Menu_Test\Menu_Test.axf</H1><HR>
-<BR><P>#&#060CALLGRAPH&#062# ARM Linker, 6220000: Last Updated: Fri Dec 25 23:50:08 2026
+<BR><P>#&#060CALLGRAPH&#062# ARM Linker, 6220000: Last Updated: Sat Dec 26 01:00:22 2026
 <BR><P>
 <H3>Maximum Stack Usage =        504 bytes + Unknown(Cycles, Untraceable Function Pointers)</H3><H3>
 Call chain for Maximum Stack Depth:</H3>
@@ -259,8 +259,9 @@ Global Symbols
 
 <P><STRONG><a name="[c3]"></a>__aeabi_memcpy8</STRONG> (Thumb, 0 bytes, Stack size 0 bytes, memcpya.o(.text), UNUSED)
 
-<P><STRONG><a name="[42]"></a>__aeabi_memset</STRONG> (Thumb, 14 bytes, Stack size 0 bytes, memseta.o(.text), UNUSED)
-<BR><BR>[Called By]<UL><LI><a href="#[43]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;_memset$wrapper
+<P><STRONG><a name="[42]"></a>__aeabi_memset</STRONG> (Thumb, 14 bytes, Stack size 0 bytes, memseta.o(.text))
+<BR><BR>[Called By]<UL><LI><a href="#[35]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;main
+<LI><a href="#[43]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;_memset$wrapper
 <LI><a href="#[41]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__aeabi_memclr
 </UL>
 
@@ -831,7 +832,7 @@ Global Symbols
 <BR><BR>[Called By]<UL><LI><a href="#[35]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;main
 </UL>
 
-<P><STRONG><a name="[ad]"></a>Line_ControlReset</STRONG> (Thumb, 178 bytes, Stack size 0 bytes, line.o(.text.Line_ControlReset))
+<P><STRONG><a name="[ad]"></a>Line_ControlReset</STRONG> (Thumb, 180 bytes, Stack size 0 bytes, line.o(.text.Line_ControlReset))
 <BR><BR>[Called By]<UL><LI><a href="#[35]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;main
 </UL>
 
@@ -839,7 +840,7 @@ Global Symbols
 <BR><BR>[Called By]<UL><LI><a href="#[35]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;main
 </UL>
 
-<P><STRONG><a name="[4e]"></a>Line_ControlStep</STRONG> (Thumb, 5202 bytes, Stack size 80 bytes, line.o(.text.Line_ControlStep))
+<P><STRONG><a name="[4e]"></a>Line_ControlStep</STRONG> (Thumb, 5232 bytes, Stack size 80 bytes, line.o(.text.Line_ControlStep))
 <BR><BR>[Stack]<UL><LI>Max Depth = 120<LI>Call Chain = Line_ControlStep &rArr; Line_Lost
 </UL>
 <BR>[Calls]<UL><LI><a href="#[87]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;Line_Lost
@@ -1123,7 +1124,7 @@ Global Symbols
 </UL>
 <BR>[Address Reference Count : 1]<UL><LI> printf6.o(i.__0printf$6)
 </UL>
-<P><STRONG><a name="[35]"></a>main</STRONG> (Thumb, 4856 bytes, Stack size 200 bytes, main.o(.text.main))
+<P><STRONG><a name="[35]"></a>main</STRONG> (Thumb, 5272 bytes, Stack size 200 bytes, main.o(.text.main))
 <BR><BR>[Stack]<UL><LI>Max Depth = 504<LI>Call Chain = main &rArr; UART_Task &rArr; __0sscanf &rArr; __vfscanf_char &rArr; __vfscanf &rArr; _scanf_int
 </UL>
 <BR>[Calls]<UL><LI><a href="#[68]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;HAL_TIM_MspPostInit
@@ -1179,6 +1180,7 @@ Global Symbols
 <LI><a href="#[96]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__2sprintf
 <LI><a href="#[57]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__2printf
 <LI><a href="#[ac]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__aeabi_memclr4
+<LI><a href="#[42]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__aeabi_memset
 <LI><a href="#[a6]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;__aeabi_memcpy4
 <LI><a href="#[56]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;puts
 </UL>

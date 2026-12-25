@@ -55,6 +55,7 @@ volatile int16_t g_line_snap_v;
 
 static int base_speed, drive_speed, odo_speed;
 static int exit_ticks;
+static int turn_recover_ticks;
 static uint32_t start_ms, distance_x100;
 static int last_error, last_turn, last_count, direction;
 static int bend_ticks, bend_kind, edge_brake, soft_edge, center_ticks;
@@ -145,6 +146,7 @@ void Line_ControlReset(uint32_t now)
 {
     drive_speed = base_speed = Line_RunSpeed();
     exit_ticks = 0;
+    turn_recover_ticks = 0;
     odo_speed = 0;
     start_ms = now;
     distance_x100 = 0;
@@ -488,13 +490,19 @@ static void Line_Normal(int error, int count, int *left, int *right)
              Abs(error) >= LC_EDGE_ENTER_E)
         exit_ticks = 0;
 
+    /* 刚经历真实丢线后重新见黑：延长低速收敛，不让旋转惯性在提速后继续放大。 */
+    if (white_ticks >= LC_LOST_DEBOUNCE && (action == PIVOT || action == EDGE))
+        turn_recover_ticks = LC_TURN_RECOVER_TICKS;
+
     Line_RememberBend(error, count);
-    if (bend_ticks > 0)
+    if (bend_ticks > 0 || turn_recover_ticks > 0)
         drive_speed = Limit(base_speed, 0, LC_BEND_SPEED);
     else if (drive_speed < base_speed)
         drive_speed = Limit(drive_speed + LC_EXIT_STEP, 0, base_speed);
-    /* 弯道降速只降低前冲速度，不再同步压缩普通纠偏差速。 */
+    /* 降速时用独立上限折中：比原力度小，但比随速度一起缩小更大。 */
     limit = base_speed - LC_WHEEL_MIN;
+    if (drive_speed < base_speed && limit > LC_BEND_TURN_LIMIT)
+        limit = LC_BEND_TURN_LIMIT;
     if (exit_ticks && limit > LC_EXIT_TURN_LIMIT) limit = LC_EXIT_TURN_LIMIT;
 
     /* 只限制中心附近的尖峰，保留持续偏差的修正能力。 */
@@ -543,6 +551,7 @@ static void Line_Normal(int error, int count, int *left, int *right)
     }
 
     if (exit_ticks) exit_ticks--;
+    if (turn_recover_ticks > 0) turn_recover_ticks--;
     last_error = error;
     last_count = count;
     last_turn = turn;

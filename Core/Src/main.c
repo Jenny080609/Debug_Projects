@@ -92,10 +92,20 @@ int fputc(int ch, FILE *f)
 volatile uint8_t  line_running     = 0;   /* 0=停车，1=跑圈中 */
 volatile uint32_t line_start_tick  = 0;   /* 发车时刻（HAL_GetTick） */
 volatile uint32_t line_lap_ms      = 0;   /* 本圈用时（毫秒） */
-volatile uint8_t  line_end_reason  = 0;   /* 0=未跑/手动停 1=正常到终点 2=丢线放弃 */
+volatile uint8_t  line_end_reason  = 0;   /* 0=未跑/已退出 1=正常到终点 2=丢线放弃 3=行驶中手动停 */
 volatile uint8_t  line_event       = 0;   /* 中断置位：1=到终点 2=放弃，主循环处理 */
 static volatile char line_pre[LINE_SENSOR_NUM];  /* 全白前最后一次见黑的五路读数 */
 uint32_t line_ui_tick              = 0;   /* 显示计时（只在主循环用） */
+
+/* OLED一行16字符：时间/原因文本长度变化时补空格，避免残留旧字符。 */
+static void Line_PadDisplay(char *buf)
+{
+  uint8_t n = 0;
+
+  while (buf[n] != '\0') n++;
+  while (n < 16) buf[n++] = ' ';
+  buf[n] = '\0';
+}
 #if LC_TRACE_ENABLE
 #include <string.h>
 typedef struct {
@@ -551,7 +561,7 @@ int main(void)
             Print_LineScore();
           }
 
-          line_end_reason = 0;                  /* 手动停不算跑完 */
+          line_end_reason = was_running ? 3 : 0; /* 手动停不算完赛，但保留显示时间 */
           line_event      = 0;
 #if LC_TRACE_ENABLE
           if (was_running)
@@ -733,18 +743,31 @@ int main(void)
         {
           /* 跑圈中：实时累加显示已用时间（整数毫秒换算，不依赖浮点 printf） */
           ms = now - line_start_tick;
-          sprintf(buf, "Time: %lu.%lu s ",
+          sprintf(buf, "Time: %lu.%lu s",
                   (unsigned long)(ms / 1000), (unsigned long)((ms % 1000) / 100));
+          Line_PadDisplay(buf);
         }
         else if (line_end_reason == 1)          /* 正常到达终点 */
         {
-          sprintf(buf, "Last: %lu.%lu s ",
+          sprintf(buf, "Last: %lu.%lu s",
                   (unsigned long)(line_lap_ms / 1000),
                   (unsigned long)((line_lap_ms % 1000) / 100));
+          Line_PadDisplay(buf);
         }
-        else if (line_end_reason == 2)          /* 找线超时：不算成绩，不显示 Last */
+        else if (line_end_reason == 2)          /* 找线超时：不算成绩，仍显示总用时和原因 */
         {
-          sprintf(buf, "GiveUp %-9s", Line_StopReason());
+          sprintf(buf, "T:%lu.%lu s %s",
+                  (unsigned long)(line_lap_ms / 1000),
+                  (unsigned long)((line_lap_ms % 1000) / 100),
+                  Line_StopReason());
+          Line_PadDisplay(buf);
+        }
+        else if (line_end_reason == 3)          /* 行驶中手动停车：显示已运行总用时 */
+        {
+          sprintf(buf, "T:%lu.%lu s Manual",
+                  (unsigned long)(line_lap_ms / 1000),
+                  (unsigned long)((line_lap_ms % 1000) / 100));
+          Line_PadDisplay(buf);
         }
         else
         {

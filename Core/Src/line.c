@@ -678,6 +678,13 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
         pivot_ms = now;
     }
     if (now - pivot_ms >= LC_PIVOT_MS) return LC_GIVEUP;
+    /* Keep confirmed corners and all active ring phases on the original pair. */
+    if (action == EDGE && ring_state == RING_NONE)
+    {
+        *left  = direction > 0 ? LC_EDGE_OUTER : LC_EDGE_INNER;
+        *right = direction > 0 ? LC_EDGE_INNER : LC_EDGE_OUTER;
+        return LC_LOST;
+    }
     *left  = direction > 0 ? LC_PIVOT_OUTER : LC_PIVOT_INNER;
     *right = direction > 0 ? LC_PIVOT_INNER : LC_PIVOT_OUTER;
     return LC_LOST;

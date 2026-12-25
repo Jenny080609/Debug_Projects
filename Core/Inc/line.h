@@ -58,6 +58,8 @@
 #define LC_PIVOT_MS          400U   /* 直角和折角都从首次反转内轮开始计时 */
 #define LC_PIVOT_INNER       (-25)
 #define LC_PIVOT_OUTER        45
+#define LC_EDGE_OUTER         40
+#define LC_EDGE_INNER        (-15)
 #define LC_EDGE_ENTER_E       15
 #define LC_EDGE_SOFT_MS       60U   /* 最外侧丢线后先向前纠偏，避免短暂漏检时反转 */
 #define LC_EDGE_CENTER_MS    120U   /* 靠近中心后丢线，等待相邻探头接回 */

@@ -893,8 +893,12 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
             last_error = error;
         }
         last_turn = turn;
-        *left = base_speed + turn;
-        *right = base_speed - turn;
+        /* 入环引导沿用降速后的 drive_speed；出环引导保持原基准。 */
+        {
+            int guide_speed = (ring_state == RING_ENTER) ? drive_speed : base_speed;
+            *left = guide_speed + turn;
+            *right = guide_speed - turn;
+        }
     }
     else if (count == 0)
         state = Line_Lost(now, left, right);

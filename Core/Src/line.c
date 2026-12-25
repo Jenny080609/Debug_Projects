@@ -80,6 +80,8 @@ static uint32_t return_ms, return_mm;
 /* Confirmation includes active steering and normal tracking. */
 #define RING_CONFIRM_MS 650U
 #define RING_CENTER_TICKS 3
+#define RING_EXIT_CENTER_TICKS 5
+#define RING_EXIT_WHITE_TICKS  8U   /* 捕获目标线后最多容忍8拍全白，不计入回中 */
 static uint32_t fork_mm, guide_start, last_attempt_mm;
 #define RING_REARM_MM 300U
 static int guiding, guide_seen, guide_center;
@@ -90,8 +92,8 @@ static uint8_t ring_event;
 #define ENTRY_COAST_MS (3U * LC_TICK_MS)
 static uint32_t coast_start;
 static uint8_t coast_used, coast_active;
-static uint8_t exit_seen, exit_near, exit_center;
-static uint32_t exit_mark;
+/* 出环独立确认：目标线锁存、连续中心计数、捕获后的短暂全白计数。 */
+static uint8_t exit_target, exit_center_run, exit_white_run;
 
 enum { HOLD, GAP, CORNER, EDGE, PIVOT };
 static int action, white_ticks, pivot_active;
@@ -158,7 +160,8 @@ void Line_ControlReset(uint32_t now)
     fork_ticks = 0;
     fork_phase = SEEK_RETURN;
     main_ticks = return_seen = edge_run = opposite_ticks = 0;
-    exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
+    exit_target = exit_center_run = exit_white_run = 0;
+    coast_used = coast_active = 0;
     coast_start = 0;
     ring_event = 0;
     fork_mm = guide_start = last_attempt_mm = 0;
@@ -314,7 +317,8 @@ static int Line_Branch(uint32_t now, int center_black, int first, int last, int 
     fork_phase = SEEK_RETURN;
     main_ticks = 0;
     ring_state = ring_state == RING_INSIDE ? RING_EXIT : RING_ENTER;
-    exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
+    exit_target = exit_center_run = exit_white_run = 0;
+    coast_used = coast_active = 0;
     guiding = 1;
     guide_start = now;
     last_attempt_mm = Line_OdoMm();
@@ -489,7 +493,8 @@ static void Line_Normal(int error, int count, int *left, int *right)
         drive_speed = Limit(base_speed, 0, LC_BEND_SPEED);
     else if (drive_speed < base_speed)
         drive_speed = Limit(drive_speed + LC_EXIT_STEP, 0, base_speed);
-    limit = drive_speed - LC_WHEEL_MIN;
+    /* 弯道降速只降低前冲速度，不再同步压缩普通纠偏差速。 */
+    limit = base_speed - LC_WHEEL_MIN;
     if (exit_ticks && limit > LC_EXIT_TURN_LIMIT) limit = LC_EXIT_TURN_LIMIT;
 
     /* 只限制中心附近的尖峰，保留持续偏差的修正能力。 */
@@ -694,7 +699,8 @@ static LC_State_t Line_Lost(uint32_t now, int *left, int *right)
 static void Line_EndGuide(int confirmed)
 {
     int entering = ring_state == RING_ENTER;
-    exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
+    exit_target = exit_center_run = exit_white_run = 0;
+    coast_used = coast_active = 0;
     if (!confirmed) ring_event = entering ? ENTER_REJECT : EXIT_REJECT;
     else if (!entering) ring_event = EXIT_ACCEPT;
     if (confirmed)
@@ -777,7 +783,8 @@ static int Line_RingTurn(uint32_t now, int count, int error, int split)
     if (count == 1 && error == 0)
     {
         turn = 0;
-        if (guide_seen && ++guide_center >= RING_CENTER_TICKS)
+        if (ring_state == RING_ENTER && guide_seen &&
+            ++guide_center >= RING_CENTER_TICKS)
         {
             Line_EndGuide(1);
             return 0;
@@ -785,31 +792,42 @@ static int Line_RingTurn(uint32_t now, int count, int error, int split)
     }
     else
         guide_center = 0;
-    /* Additional exit-only confirmation. Never infer success from a
-       straight line alone. Preserve the legacy fast confirmation above. */
+    /* 出环必须先在出口侧看到目标线，再连续5拍仅中探头压线。
+       目标线捕获后的短暂全白只冻结计数；超时、反向或分叉则作废。
+       入环仍沿用上面的3拍快速确认，两套判据不再互相绕过。 */
     if (ring_state == RING_EXIT && elapsed < RING_CONFIRM_MS)
     {
-        if (split || !count || count >= 3 || offset <= -10)
-            exit_center = exit_seen = exit_near = 0;
+        if (split || count >= 3 || (count && offset <= -10))
+        {
+            exit_target = exit_center_run = exit_white_run = 0;
+        }
+        else if (!count)
+        {
+            if (exit_target)
+            {
+                if (exit_white_run < RING_EXIT_WHITE_TICKS)
+                    exit_white_run++;
+                else
+                    exit_target = exit_center_run = exit_white_run = 0;
+            }
+        }
+        else if (count == 1 && error == 0)
+        {
+            exit_white_run = 0;
+            if (exit_target && exit_center_run < RING_EXIT_CENTER_TICKS)
+                exit_center_run++;
+            if (exit_target && exit_center_run >= RING_EXIT_CENTER_TICKS)
+            {
+                Line_EndGuide(1);
+                return 0;
+            }
+        }
         else
         {
+            exit_center_run = 0;
+            exit_white_run = 0;
             if (count == 1 && offset >= 10)
-            {
-                exit_seen = 1;
-                exit_mark = now;
-            }
-            if (exit_seen && now - exit_mark > 80U) exit_seen = 0;
-            if (exit_seen && elapsed >= LC_RING_EXIT_GUIDE_MS &&
-                Abs(error) <= LC_GAP_MAX_E)
-            {
-                if (count == 1 && !error) exit_center = 1;
-                if (++exit_near >= 5 && exit_center)
-                {
-                    Line_EndGuide(1);
-                    return 0;
-                }
-            }
-            else exit_center = exit_near = 0;
+                exit_target = 1;
         }
     }
     if (elapsed >= RING_CONFIRM_MS) Line_EndGuide(0);
@@ -890,7 +908,8 @@ LC_State_t Line_ControlStep(const char *s, uint32_t now, int *left, int *right)
     {
         ring_state = RING_NONE;
         fork_phase = SEEK_RETURN;
-        exit_center = exit_seen = exit_near = coast_used = coast_active = 0;
+        exit_target = exit_center_run = exit_white_run = 0;
+        coast_used = coast_active = 0;
         guiding = guide_seen = guide_center = fork_ticks = 0;
         *left = *right = 0;
     }

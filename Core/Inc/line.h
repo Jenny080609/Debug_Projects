@@ -47,7 +47,7 @@
 #define LC_GAP_MAX_E           5
 #define LC_GAP_STRAIGHT_TICKS 15
 #define LC_WHITE_MAX_MS      800U   /* 连续全白的最长时间，含断路 */
-#define LC_BEND_SPEED         22    /* 弯道入口及刚找回线时的速度上限 */
+#define LC_BEND_SPEED         16    /* 弯道入口及刚找回线时的速度上限 */
 #define LC_EXIT_STEP           1    /* 回中后每 10 ms 恢复的速度 */
 #define LC_EXIT_SOFT_TICKS    12    /* 急转重新见线后最多缓和 120 ms */
 #define LC_EXIT_EDGE_TICKS     4    /* 仍在外侧时最多缓和 40 ms */
